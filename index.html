@@ -204,7 +204,11 @@ function copy(text,done){
   try{if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){toast(done||'Copied')},fb);return}}catch(e){}
   fb();
 }
-function errMsg(e){return (e&&e.message)?e.message:'Something went wrong. Please try again.'}
+var NOT_SAVED='That change was not saved. You may not have permission, or it was already removed. Refresh the page and try again.';
+function errMsg(e){if(e&&e.code==='PGRST116')return NOT_SAVED;return (e&&e.message)?e.message:'Something went wrong. Please try again.'}
+/* Supabase returns no error when its access rules silently skip a row, so writes ask for the
+   affected rows back and treat an empty result as "nothing changed". */
+function noRows(r){return !r.error&&!(r.data&&r.data.length)}
 
 /* ---------- validation (display only; the database enforces the real rules) ---------- */
 var TYPOS={'gmial.com':'gmail.com','gmai.com':'gmail.com','gamil.com':'gmail.com','gmail.co':'gmail.com','gmail.con':'gmail.com','hotmial.com':'hotmail.com','yaho.com':'yahoo.com','outlok.com':'outlook.com'};
@@ -329,6 +333,12 @@ function judgeProgress(round,jid){
   ts.forEach(function(t){var e=entry(round,jid,t.id);if(e&&(e.recused||e.marks))done++});
   return {done:done,total:ts.length};
 }
+/* The stepper can't go above the number of teams that can pitch, so the number shown,
+   the cut line and the number sent to advance_to_finals always agree. */
+function finalistMax(){return Math.max(1,Math.min(20,eligible(1).length))}
+function finalistCount(){return clamp(S.fcount,1,finalistMax())}
+function prizeMax(){return Math.max(1,Math.min(10,eligible(2).length||10))}
+function prizeCount(){return clamp(S.ev.prize_count,1,prizeMax())}
 function missingScores(round){return S.judges.reduce(function(a,j){var p=judgeProgress(round,j.id);return a+p.total-p.done},0)}
 function teamIssueCount(t){
   var n=0;teamPeople(t.id).forEach(function(p){if(nameIssue(p.name))n++;if(emailIssue(p.email))n++;if(phoneIssue(p.phone))n++});
@@ -420,8 +430,16 @@ function peopleTab(){
     (rows?'<div class="list">'+rows+'</div>':'<p class="empty">'+(S.teams.length?'No teams match your search.':'No registrations yet. They will appear here as soon as someone registers.')+'</p>');
 }
 
+/* Quote a CSV cell. Names and team names come from the public registration form, so a value
+   starting with = + - @ could run as a formula in Excel or Google Sheets; prefix those with '.
+   Phone numbers such as +92 300 1234567 are left as they are. */
+function csvCell(v){
+  v=String(v==null?'':v);
+  if(/^[=+\-@\t\r]/.test(v)&&!/^\+?[\d\s()-]+$/.test(v))v="'"+v;
+  return /[",\n\r]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
+}
 function exportHere(){
-  function q(v){v=String(v==null?'':v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}
+  var q=csvCell;
   var tmap={};S.teams.forEach(function(t){tmap[t.id]=t});
   var list=S.people.filter(function(p){return p.checked_in_at}).sort(function(a,b){return a.checked_in_at.localeCompare(b.checked_in_at)});
   var out=['Name,Team,University,Email,Phone,Pass code,Checked in at'];
@@ -463,7 +481,7 @@ function judgingTab(){
     var p=judgeProgress(round,j.id), pct=p.total?Math.round(p.done/p.total*100):0;
     return '<div class="jrow"><div><b>'+esc(j.name)+'</b> <span class="sm">'+p.done+' of '+p.total+' scored</span><div class="meter"><i style="width:'+pct+'%"></i></div></div><div class="row"><button class="btn small" data-a="copyjudge" data-id="'+j.id+'">Copy link</button><button class="link small" data-a="deljudge" data-id="'+j.id+'">Remove</button></div></div>';
   }).join('');
-  var cut=round===1?S.fcount:e.prize_count;
+  var cut=round===1?finalistCount():prizeCount();
   var tie=rows.length>cut&&rows[cut-1].avg!=null&&rows[cut].avg!=null&&rows[cut-1].avg.toFixed(1)===rows[cut].avg.toFixed(1);
   var unc=round===1?eligible(1).filter(function(t){return S.judges.length&&!S.judges.some(function(j){return judgeCovers(j.id,t.id,1)})}):[];
   var uncNote=unc.length?'<p class="note flag"><b>'+plural(unc.length,'team has','teams have')+' no judge.</b> '+esc(unc.slice(0,3).map(function(t){return t.name}).join(', '))+(unc.length>3?' and more':'')+'. Open Setup to choose which judge scores them.</p>':'';
@@ -486,15 +504,15 @@ function judgingTab(){
     ctl='<h2 class="sec">Winners</h2><div class="list">'+w.map(function(x,i){return '<div class="win"><span class="num">'+(i+1)+'</span><div><h2>'+esc(x.t.name)+'</h2><p class="sm">'+esc(x.t.university)+'</p></div><span class="nm sc">'+(x.avg==null?'':x.avg.toFixed(1))+'</span></div>'}).join('')+'</div>'+
       '<div class="row" style="margin-top:14px"><button class="btn" data-a="copywin">Copy results</button><button class="btn" data-a="unannounce">Reopen scoring</button><button class="btn" data-a="togglescores">'+(e.scores_visible?'Hide scores from teams':'Show scores to teams')+'</button></div>';
   }else if(round===1){
-    ctl='<div class="row" style="margin:16px 0"><span>Advance the top</span><div class="stepper"><button data-a="fstep" data-v="-1" aria-label="Fewer teams">&minus;</button><output>'+S.fcount+'</output><button data-a="fstep" data-v="1" aria-label="More teams">+</button></div><span>teams to the finals</span><button class="btn primary" data-a="advance"'+(rows.some(function(r){return r.avg!=null})?'':' disabled')+'>Advance</button></div>';
+    ctl='<div class="row" style="margin:16px 0"><span>Advance the top</span><div class="stepper"><button data-a="fstep" data-v="-1" aria-label="Fewer teams">&minus;</button><output>'+finalistCount()+'</output><button data-a="fstep" data-v="1" aria-label="More teams">+</button></div><span>teams to the finals</span><button class="btn primary" data-a="advance"'+(rows.some(function(r){return r.avg!=null})?'':' disabled')+'>Advance</button></div>';
   }else{
-    ctl='<div class="row" style="margin:16px 0"><span>Prizes</span><div class="stepper"><button data-a="pstep" data-v="-1" aria-label="Fewer prizes">&minus;</button><output>'+e.prize_count+'</output><button data-a="pstep" data-v="1" aria-label="More prizes">+</button></div><button class="btn primary" data-a="announce"'+(rows.some(function(r){return r.avg!=null})?'':' disabled')+'>Announce winners</button><button class="btn" data-a="reopen">Back to round 1</button></div>';
+    ctl='<div class="row" style="margin:16px 0"><span>Prizes</span><div class="stepper"><button data-a="pstep" data-v="-1" aria-label="Fewer prizes">&minus;</button><output>'+prizeCount()+'</output><button data-a="pstep" data-v="1" aria-label="More prizes">+</button></div><button class="btn primary" data-a="announce"'+(rows.some(function(r){return r.avg!=null})?'':' disabled')+'>Announce winners</button><button class="btn" data-a="reopen">Back to round 1</button></div>';
   }
   return '<h2 class="sec" style="margin-top:0">Judges</h2><p class="hint" style="margin:0 0 6px">Each judge opens their own link on their phone. They only see teams to score and their own scores.</p>'+
     (judgesHtml?'<div class="list">'+judgesHtml+'</div>':'<p class="empty" style="padding:12px 0">No judges yet. Add the first one below.</p>')+
     '<div class="row" style="margin-top:12px"><input class="in search" id="jn" placeholder="Judge name" data-enter="addjudge" aria-label="Judge name"><button class="btn small" data-a="addjudge">Add judge</button></div>'+
     '<h2 class="sec">'+(round===1?'Round 1: everyone pitches':'Finals')+'</h2>'+
-    (rows.length?'<p class="sub" style="margin-top:0">'+plural(rows.length,'team')+(round===1?' pitched. ':' in the finals. ')+(miss?plural(miss,'score is','scores are')+' still missing.':'All scores are in.')+'</p>':'<p class="sub" style="margin-top:0">'+(round===1?'Teams appear here once someone from the team is checked in.':'No finalists yet.')+'</p>')+
+    (rows.length?'<p class="sub" style="margin-top:0">'+plural(rows.length,'team')+(round===1?' pitched. ':' in the finals. ')+(!S.judges.length?'Add judges below to start scoring.':miss?plural(miss,'score is','scores are')+' still missing.':'All scores are in.')+'</p>':'<p class="sub" style="margin-top:0">'+(round===1?'Teams appear here once someone from the team is checked in.':'No finalists yet.')+'</p>')+
     uncNote+(e.announced?'':ctl)+(tie&&!e.announced?'<p class="note flag"><b>Tie at the cut.</b> '+esc(rows[cut-1].t.name)+' and '+esc(rows[cut].t.name)+' have the same average. Decide with your head judge before you continue.</p>':'')+table+(e.announced?ctl:'');
 }
 
@@ -529,14 +547,22 @@ async function remSave(quiet){
   if(d.enabled&&!d.venue.trim()){toast('Add the venue so the reminder is useful');return false}
   var iso=null;
   if(d.send_local){var dt=new Date(d.send_local);if(isNaN(dt.getTime())){toast('That send time is not valid');return false}iso=dt.toISOString()}
+  var rem={enabled:d.enabled,venue:d.venue.trim(),time:d.time.trim(),notes:d.notes.trim(),send_at:iso};
+  /* Already saved as-is (for example by "Save reminder" just before "Send me a test"):
+     skip the save so the past-time warning is not asked again. */
+  var cur=S.ev.reminder||{};
+  if(['enabled','venue','time','notes'].every(function(k){return (cur[k]||'')===(rem[k]||'')})&&(cur.send_at?new Date(cur.send_at).getTime():null)===(iso?new Date(iso).getTime():null)){
+    if(!quiet)toast('Reminder saved');
+    return true;
+  }
   if(d.enabled&&iso&&new Date(iso)<new Date()&&!window.confirm('That time has already passed, so the reminder will go out within about 15 minutes. Continue?'))return false;
-  var r=await sb.rpc('save_reminder',{p_event:S.ev.id,p_reminder:{enabled:d.enabled,venue:d.venue.trim(),time:d.time.trim(),notes:d.notes.trim(),send_at:iso}});
+  var r=await sb.rpc('save_reminder',{p_event:S.ev.id,p_reminder:rem});
   if(r.error){toast(errMsg(r.error));return false}
   S.ev=r.data;S.remDraft=null;
   if(!quiet)toast('Reminder saved');
   render();return true;
 }
-function certDraft(){return S.certDraft||(S.certDraft=JSON.parse(JSON.stringify(S.ev.certificate)))}
+function certDraft(){return S.certDraft||(S.certDraft=JSON.parse(JSON.stringify(S.ev.certificate||{})))}
 function assignHtml(){
   if(!S.judges.length)return '<p class="empty" style="padding:6px 0">Add your judges in the Judging tab first.</p>';
   var total=S.teams.length;
@@ -567,7 +593,7 @@ function afterHtml(){
     (hasBg?'<label class="row" style="margin:0 0 14px"><input type="checkbox" id="c-showtext" style="width:20px;height:20px" data-edit="1" data-i="cert" data-f="show_text"'+(c.show_text?' checked':'')+'> Also write a title, text and signatures on my design <span class="sm">(leave off if it already has them)</span></label>':'')+
     '<p style="font-weight:600;margin:6px 0 8px">Participant name</p>'+
     '<div class="row"><div class="fld" style="flex:1;min-width:190px"><label for="c-font">Font</label><select class="in" id="c-font" data-edit="1" data-i="cert" data-f="name_font">'+fontOpts+'</select></div><div class="fld"><label for="c-ncol">Color</label><input type="color" id="c-ncol" data-edit="1" data-i="cert" data-f="name_color" value="'+esc(c.name_color||'#241B35')+'" style="width:64px;height:42px;padding:2px;border:1.5px solid var(--line);border-radius:8px;background:var(--surface)"></div></div>'+
-    '<div class="row">'+rng('c-size','name_size','Size',60,320,+c.name_size||170)+rng('c-x','xpos','Left and right',5,95,+c.xpos)+rng('c-y','ypos','Up and down',10,90,+c.ypos)+'</div>'+
+    '<div class="row">'+rng('c-size','name_size','Size',60,320,+c.name_size||170)+rng('c-x','xpos','Left and right',5,95,+c.xpos)+rng('c-y','ypos','Up and down',certYRange(c)[0],certYRange(c)[1],clamp(+c.ypos||46,certYRange(c)[0],certYRange(c)[1]))+'</div>'+
     '<label class="row" style="margin:4px 0 8px"><input type="checkbox" id="c-showdate" style="width:20px;height:20px" data-edit="1" data-i="cert" data-f="show_date"'+(c.show_date?' checked':'')+'> Show the event date</label>'+
     (c.show_date?'<div class="row">'+rng('c-dx','date_x','Date left and right',5,95,+c.date_x)+rng('c-dy','date_y','Date up and down',5,95,+c.date_y)+'</div>':'')+
     textFields+
@@ -584,7 +610,7 @@ function setupTab(){
   return '<h2 class="sec" style="margin-top:0">Event details</h2>'+
     '<div class="fld"><label for="s-name">Name</label><input class="in" id="s-name" data-edit="1" data-c="evf" data-f="name" value="'+esc(e.name)+'"></div>'+
     '<div class="fld"><label for="s-date">Date</label><input class="in" id="s-date" data-edit="1" type="date" data-c="evf" data-f="starts_on" value="'+esc(e.starts_on||'')+'" style="max-width:220px"></div>'+
-    '<div class="fld"><label for="s-site">Website address (used in emails)</label><input class="in" id="s-site" data-edit="1" data-c="siteurl" value="'+esc(e.site_url||(/^https?:/.test(location.protocol)?base():''))+'" placeholder="https://your-site.netlify.app/"><div class="hint">Where you host Runsheet. Pass links in emails point here.</div></div>'+
+    '<div class="fld"><label for="s-site">Website address (used in emails)</label><input class="in" id="s-site" data-edit="1" data-c="siteurl" value="'+esc(e.site_url||(/^https?:/.test(location.protocol)?base():''))+'" placeholder="https://your-site.pages.dev/"><div class="hint">Where you host Runsheet. Pass links in emails point here.</div></div>'+
     '<div class="row"><div class="fld"><label for="s-min">Smallest team</label><input class="in" id="s-min" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="min_team" value="'+e.min_team+'" style="width:110px"></div><div class="fld"><label for="s-max">Largest team</label><input class="in" id="s-max" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="max_team" value="'+e.max_team+'" style="width:110px"></div></div>'+
     '<h2 class="sec">Judging criteria</h2><p class="hint" style="margin:0 0 12px">Each event has its own. Scores run from 1 to 10 and weights are relative, so they do not need to add up to 100.'+(locked?' Criteria are locked because judges have started scoring.':'')+'</p>'+
     crits+(locked?'':'<div class="row" style="margin-top:8px"><button class="btn small" data-a="addcrit"'+(cd.length>=8?' disabled':'')+'>Add a criterion</button><button class="btn primary small" data-a="savecrit">Save criteria</button></div>')+
@@ -773,6 +799,9 @@ function certCfg(c){
   if(!FONTS[o.name_font])o.name_font='Great Vibes';
   return o;
 }
+/* With the built-in title, line and body text, those move with the name, so the name only
+   moves within the band where all of them stay on the certificate. */
+function certYRange(c){return c.show_text?[42,55]:[10,90]}
 async function drawCert(canvas,c0,v){
   var c=certCfg(c0),W=2000,H=1414;canvas.width=W;canvas.height=H;
   var x=canvas.getContext('2d'),nm=String(v.name||''),F=FONTS[c.name_font];
@@ -784,7 +813,7 @@ async function drawCert(canvas,c0,v){
   if(!drew){x.strokeStyle=ink;x.lineWidth=6;x.strokeRect(70,70,W-140,H-140);x.fillStyle='#F3B02A';x.fillRect(W/2-90,112,180,14)}
   var D=FONTS['Big Shoulders Display'].css,B='"Instrument Sans",system-ui,sans-serif';
   x.textAlign='center';
-  var cx=W*(+c.xpos/100),ny=H*(+c.ypos/100);
+  var yr=certYRange(c),cx=W*(+c.xpos/100),ny=H*(clamp(+c.ypos||46,yr[0],yr[1])/100),EDGE=90;
   if(c.show_text){
     x.textBaseline='alphabetic';
     x.fillStyle=ink;x.font='800 120px '+D;x.fillText(fillVars(c.title,v),W/2,ny-H*0.25,W*0.8);
@@ -801,8 +830,9 @@ async function drawCert(canvas,c0,v){
   }
   var size=clamp(+c.name_size||170,40,360),maxW=W*0.72;
   do{x.font=F.w+' '+size+'px '+F.css;size-=4}while(x.measureText(nm).width>maxW&&size>40);
+  var nw=x.measureText(nm).width;cx=clamp(cx,nw/2+EDGE,W-nw/2-EDGE);
   x.textBaseline='middle';x.fillStyle=c.name_color||ink;x.fillText(nm,cx,ny);
-  if(c.show_date&&v.date){x.textBaseline='middle';x.fillStyle=soft;x.font='400 36px '+B;x.fillText(v.date,W*(+c.date_x/100),H*(+c.date_y/100))}
+  if(c.show_date&&v.date){x.textBaseline='middle';x.fillStyle=soft;x.font='400 36px '+B;var dw=x.measureText(v.date).width;x.fillText(v.date,clamp(W*(+c.date_x/100),dw/2+EDGE,W-dw/2-EDGE),H*(+c.date_y/100))}
 }
 var liveT=null;
 function sampleVars(){return {name:'Ayesha Khan',team:'Byte Bandits',event:S.ev?S.ev.name:'Your event',date:S.ev&&S.ev.starts_on?fmtDate(S.ev.starts_on):'14 November 2026'}}
@@ -917,7 +947,7 @@ async function importCSV(text){
   return {t:newT,p:added,s:skipped};
 }
 function exportCSV(){
-  function q(v){v=String(v==null?'':v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}
+  var q=csvCell;
   var tmap={};S.teams.forEach(function(t){tmap[t.id]=t});
   var out=['Team,University,Name,Email,Phone,Pass code,Checked in'];
   S.people.forEach(function(p){var t=tmap[p.team_id]||{};out.push([t.name,t.university,p.name,p.email,p.phone,p.pass_code,p.checked_in_at?fmtTime(p.checked_in_at):''].map(q).join(','))});
@@ -978,8 +1008,8 @@ async function onCode(raw){
   var t=S.teams.filter(function(x){return x.id===p.team_id})[0]||{name:''};
   if(p.checked_in_at){res.className='res warn';res.textContent=p.name+' was already checked in at '+fmtTime(p.checked_in_at)+'.';return}
   var iso=new Date().toISOString();
-  var r=await sb.from('participants').update({checked_in_at:iso}).eq('id',p.id);
-  if(r.error){res.className='res err';res.textContent='Could not check in: '+errMsg(r.error);return}
+  var r=await sb.from('participants').update({checked_in_at:iso}).eq('id',p.id).select('id');
+  if(r.error||noRows(r)){res.className='res err';res.textContent='Could not check in: '+(r.error?errMsg(r.error):NOT_SAVED);return}
   p.checked_in_at=iso;
   var k=teamPeople(p.team_id).filter(function(x){return x.checked_in_at}).length;
   res.className='res ok';res.textContent=p.name+' is in. '+k+' of '+teamPeople(p.team_id).length+' from '+t.name+' are here.';
@@ -991,8 +1021,9 @@ async function onCode(raw){
 async function setIn(pid,on){
   var p=S.people.filter(function(x){return x.id===pid})[0];if(!p)return;
   var iso=on?new Date().toISOString():null;
-  var r=await sb.from('participants').update({checked_in_at:iso}).eq('id',pid);
+  var r=await sb.from('participants').update({checked_in_at:iso}).eq('id',pid).select('id');
   if(r.error){toast(errMsg(r.error));return}
+  if(noRows(r)){toast(NOT_SAVED);return}
   p.checked_in_at=iso;
   if(on){var t=S.teams.filter(function(x){return x.id===p.team_id})[0]||{name:''};toast(p.name+' from '+t.name+' is in.')}
   render();
@@ -1056,15 +1087,17 @@ async function act(a,el,ev){
     case 'delperson':{
       var pp=findPerson(id);if(!pp)return;
       if(!window.confirm('Remove '+(pp.name||'this person')+'?'))return;
-      var dr=await sb.from('participants').delete().eq('id',id);
+      var dr=await sb.from('participants').delete().eq('id',id).select('id');
       if(dr.error){toast(errMsg(dr.error));return}
+      if(noRows(dr)){toast(NOT_SAVED);return}
       S.people=S.people.filter(function(x){return x.id!==id});break;
     }
     case 'delteam':{
       var tt=S.teams.filter(function(x){return x.id===id})[0];if(!tt)return;
       if(!window.confirm('Remove team "'+tt.name+'" and everyone in it?'))return;
-      var tr=await sb.from('teams').delete().eq('id',id);
+      var tr=await sb.from('teams').delete().eq('id',id).select('id');
       if(tr.error){toast(errMsg(tr.error));return}
+      if(noRows(tr)){toast(NOT_SAVED);return}
       S.teams=S.teams.filter(function(x){return x.id!==id});S.people=S.people.filter(function(x){return x.team_id!==id});break;
     }
     case 'scan':startScan();return;
@@ -1081,12 +1114,13 @@ async function act(a,el,ev){
     case 'deljudge':{
       var jd=S.judges.filter(function(x){return x.id===id})[0];if(!jd)return;
       if(!window.confirm('Remove '+jd.name+' and their scores?'))return;
-      var dj=await sb.from('judges').delete().eq('id',id);
+      var dj=await sb.from('judges').delete().eq('id',id).select('id');
       if(dj.error){toast(errMsg(dj.error));return}
+      if(noRows(dj)){toast(NOT_SAVED);return}
       S.judges=S.judges.filter(function(x){return x.id!==id});S.scores=S.scores.filter(function(x){return x.judge_id!==id});break;
     }
-    case 'fstep':S.fcount=clamp(S.fcount+(+v),1,Math.max(1,Math.min(20,eligible(1).length)));break;
-    case 'pstep':{var n=clamp(S.ev.prize_count+(+v),1,Math.max(1,Math.min(10,eligible(2).length||10)));await patchEvent({prize_count:n});return}
+    case 'fstep':S.fcount=clamp(finalistCount()+(+v),1,finalistMax());break;
+    case 'pstep':{var n=clamp(prizeCount()+(+v),1,prizeMax());if(n===S.ev.prize_count)return;await patchEvent({prize_count:n});return}
     case 'advance':{
       var miss=missingScores(1);
       if(miss){S.modal={type:'confirm',title:'Some scores are missing',body:plural(miss,'score is','scores are')+' still missing. Teams are ranked on the scores that are in. Advance anyway?',act:'advancego',label:'Advance anyway',fresh:true};break}
@@ -1094,9 +1128,10 @@ async function act(a,el,ev){
     /* falls through */
     case 'advancego':{
       S.modal=null;
-      var rr=await sb.rpc('advance_to_finals',{p_event:S.ev.id,p_count:S.fcount});
+      var fc=finalistCount();
+      var rr=await sb.rpc('advance_to_finals',{p_event:S.ev.id,p_count:fc});
       if(rr.error){toast(errMsg(rr.error));render();return}
-      await reloadTeamsAndEvent();toast(S.fcount+' teams advance to the finals');break;
+      await reloadTeamsAndEvent();toast(plural(fc,'team')+(fc===1?' advances':' advance')+' to the finals');break;
     }
     case 'reopen':{
       if(!window.confirm('Go back to round 1? Finals scores will be deleted.'))return;
@@ -1123,8 +1158,8 @@ async function act(a,el,ev){
     }
     case 'delevent':{
       if(!window.confirm('Delete "'+S.ev.name+'" with all registrations and scores? This cannot be undone.'))return;
-      var de=await sb.from('events').delete().eq('id',S.ev.id);
-      if(de.error){toast('Only the person who created the event can delete it.');return}
+      var de=await sb.from('events').delete().eq('id',S.ev.id).select('id');
+      if(de.error||noRows(de)){toast('Only the person who created the event can delete it.');return}
       toast('Event deleted');go('#/');return;
     }
     case 'addmem':if(S.form.members.length<S.pub.max_team)S.form.members.push({name:'',email:'',phone:''});break;
@@ -1241,7 +1276,7 @@ async function act(a,el,ev){
       return;
     }
     case 'rmbg':{
-      var old=S.ev.certificate.bg;
+      var old=(S.ev.certificate||{}).bg;
       var okb=await patchEvent({certificate:Object.assign({},S.ev.certificate,{bg:''})},'Background removed');
       if(okb){certDraft().bg='';if(old){try{await sb.storage.from('cert-backgrounds').remove([old])}catch(e){}}render()}
       return;
@@ -1260,7 +1295,7 @@ document.addEventListener('click',function(e){
   if(e.target&&e.target.id==='certlive'){
     var rc=e.target.getBoundingClientRect(),cd=certDraft();
     cd.xpos=clamp(Math.round((e.clientX-rc.left)/rc.width*100),5,95);
-    cd.ypos=clamp(Math.round((e.clientY-rc.top)/rc.height*100),10,90);
+    var yr=certYRange(certCfg(cd));cd.ypos=clamp(Math.round((e.clientY-rc.top)/rc.height*100),yr[0],yr[1]);
     var ix=$('c-x'),iy=$('c-y');if(ix)ix.value=cd.xpos;if(iy)iy.value=cd.ypos;
     drawLive();return;
   }
@@ -1302,8 +1337,9 @@ document.addEventListener('change',async function(e){
     var p=findPerson(t.dataset.pid);if(!p)return;
     var f=t.dataset.f,val=t.value.trim();
     if(f==='email')val=val.toLowerCase();
-    var r=await sb.from('participants').update((function(){var o={};o[f]=val;return o})()).eq('id',p.id);
+    var r=await sb.from('participants').update((function(){var o={};o[f]=val;return o})()).eq('id',p.id).select('id');
     if(r.error){toast(/duplicate|unique/i.test(r.error.message)?'That email is already used by someone else in this event.':errMsg(r.error));t.value=p[f];return}
+    if(noRows(r)){toast(NOT_SAVED);t.value=p[f];return}
     p[f]=val;dirty=false;render();
   }else if(c==='evf'){
     var f2=t.dataset.f,o={},val2=t.value;
@@ -1325,7 +1361,7 @@ document.addEventListener('change',async function(e){
     var path=S.ev.id+'/bg-'+Date.now()+'.'+ext;
     var up=await sb.storage.from('cert-backgrounds').upload(path,cfile,{contentType:cfile.type,upsert:false});
     if(up.error){toast(errMsg(up.error));return}
-    var oldp=S.ev.certificate.bg;
+    var oldp=(S.ev.certificate||{}).bg;
     var okc=await patchEvent({certificate:Object.assign({},S.ev.certificate,{bg:path})},'Background uploaded. Now tick "Let participants download certificates" so it shows on pass pages.');
     if(okc){certDraft().bg=path;if(oldp){try{await sb.storage.from('cert-backgrounds').remove([oldp])}catch(e){}}render()}
   }else if(c==='impfile'){
