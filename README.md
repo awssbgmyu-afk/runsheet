@@ -22,6 +22,7 @@ The whole app is `index.html`. There is no build step.
 | Supabase Edge Functions `send-pass` and `send-reminders` | Send pass links and reminder emails | Supabase project, not in this repository |
 | Supabase Edge Function `send-ticket` | Sends workshop tickets with the QR code | [`supabase/functions/send-ticket/index.ts`](supabase/functions/send-ticket/index.ts) |
 | Supabase Edge Function `send-certificates` | Sends certificate emails after the event | [`supabase/functions/send-certificates/index.ts`](supabase/functions/send-certificates/index.ts) |
+| Supabase Edge Function `email-status` | Asks Brevo who received their email, for **Check delivery** | [`supabase/functions/email-status/index.ts`](supabase/functions/email-status/index.ts) |
 | Database update for certificate emails | Adds certificate ids, the public certificate page and the `certificates` storage bucket | [`supabase/migrations/20270103_certificate_emails.sql`](supabase/migrations/20270103_certificate_emails.sql) |
 | Database update for workshops and lunch | Adds the event type and the lunch time | [`supabase/migrations/20270102_workshops_and_lunch.sql`](supabase/migrations/20270102_workshops_and_lunch.sql) |
 | Brevo | Delivers the emails for these functions | Brevo account, key stored as a Supabase secret |
@@ -80,11 +81,35 @@ the ticket page without the QR code in the email, and says so.
    included) or upload a CSV. Only a name column is required; email, phone and organisation are
    picked up when present. You can also **Add a participant** by hand or share the registration
    link.
-3. Click **Email tickets now**. Everyone gets a greeting with their QR ticket and a link to it.
+3. In the **Emails** box, click **Email N people not emailed yet** (the dialog after importing
+   offers the same). Everyone gets a greeting with their QR ticket and a link to it.
    The venue and start time from **Setup**, then **Reminder email**, are included when filled in.
 4. On the day: **Check-in**, then **Scan a ticket**. At lunch: **Lunch**, then **Scan for lunch**.
    Green means give lunch, yellow means lunch was already taken, red means the person did not
    check in.
+
+## Emailing everyone and checking who got it
+
+Importing a sheet never emails anyone by itself. After an import, Runsheet says how many people
+were added and offers **Email N people now**; you can also choose **Later**. The **Emails** box on
+the Participants (or Registrations) tab always shows:
+
+- how many people were **emailed**, with the percentage,
+- how many were **delivered**, after you click **Check delivery**,
+- how many **did not get it**, with each person's name and the reason: no email address, an
+  address Brevo refused, an address that bounced, or a likely typo such as `gmial.com`.
+
+Each person in that list has **Fix email** (opens their row with the address selected) and
+**Send** or **Send again**. Changing someone's email address marks them as not emailed, so the
+**Email N people not emailed yet** button includes them again. People who were already emailed
+are never emailed twice by that button.
+
+"Emailed" means Brevo accepted the email. **Check delivery** asks Brevo what happened next, so
+wait a few minutes after sending before you rely on it. It needs the `email-status` function:
+in Supabase, open **Edge Functions**, then **Deploy a new function**, then **Via Editor**, name it
+exactly `email-status`, paste [`supabase/functions/email-status/index.ts`](supabase/functions/email-status/index.ts)
+and click **Deploy function**. It uses the same `BREVO_API_KEY` secret and does not change any
+data.
 
 ## Setting up certificate emails (one time)
 
@@ -132,7 +157,7 @@ in, which is why the text and picture are pasted. LinkedIn also only makes a rea
    For certificates, check yourself in, then use **Email certificates** in **Setup**.
 4. If nothing arrives, check **Supabase**, then **Edge Functions**, then **Logs** for
    `send-pass`, `send-reminders`, `send-ticket` and `send-certificates`, and the transactional
-   email logs in Brevo.
+   email logs in Brevo. **Check delivery** on the Participants tab shows the same per person.
    The sender address must be verified in Brevo.
 
 ## Checking Supabase security
