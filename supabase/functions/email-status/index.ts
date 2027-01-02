@@ -35,7 +35,7 @@ const CORS = {
 type Row = Record<string, any>;
 type Status = { id: string; email: string; status: "delivered" | "bounced" | "waiting"; reason: string; at: string | null };
 type Refusal = { error: string; reason: string; detail: string; status: number };
-type Result = { ok: boolean; results: Status[]; truncated?: boolean; error?: string; reason?: string; detail?: string; key?: typeof KEY_INFO };
+type Result = { ok: boolean; results: Status[]; truncated?: boolean; skipped?: string[]; error?: string; reason?: string; detail?: string; key?: typeof KEY_INFO };
 
 function reply(body: Result, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
@@ -110,31 +110,55 @@ const REASON: Record<string, string> = {
   softBounces: "Their mailbox is full or temporarily unavailable. Brevo keeps trying",
   deferred: "Their email provider delayed it. Brevo keeps trying",
 };
-const PAGE = 500, MAX_PAGES = 20;
-const day = (d: Date) => d.toISOString().slice(0, 10);
+const PAGE = 100, MAX_PAGES = 100;
+const DAY = 86400000;
+const short = (t: string) => t.replace(/\s+/g, " ").trim().slice(0, 300);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Ev = { type: string; date: string; reason: string };
+type Page = { more: boolean } | { refused: Refusal } | { bad: { status: number; detail: string } };
 
-// All events of one type in the date range for the wanted addresses.
-async function events(type: string, start: string, end: string, want: Set<string>, into: Map<string, Ev[]>): Promise<boolean | Refusal> {
+// One Brevo request. Waits and tries again when Brevo says "too many requests" or has a
+// temporary problem.
+async function brevoGet(q: URLSearchParams): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(`https://api.brevo.com/v3/smtp/statistics/events?${q}`, { headers: { "api-key": BREVO_KEY, accept: "application/json" } });
+    if ((r.status !== 429 && r.status < 500) || attempt >= 3) return r;
+    const wait = Number(r.headers.get("retry-after") || r.headers.get("x-sib-ratelimit-reset") || "");
+    await r.text().catch(() => "");
+    await sleep(Math.min(wait > 0 ? wait * 1000 : 1000 * 2 ** attempt, 8000));
+  }
+}
+
+// All events of one type for the wanted addresses. An empty answer means no events.
+async function events(type: string, days: number, want: Set<string>, into: Map<string, Ev[]>): Promise<Page> {
   // Brevo may return fewer rows than asked for, so move on by what actually came back.
   let offset = 0;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const q = new URLSearchParams({ event: type, startDate: start, endDate: end, limit: String(PAGE), offset: String(offset), sort: "desc" });
-    const r = await fetch(`https://api.brevo.com/v3/smtp/statistics/events?${q}`, { headers: { "api-key": BREVO_KEY, accept: "application/json" } });
-    if (r.status === 401 || r.status === 403) return await refusal(r);
-    if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
-    const list: Row[] = (await r.json()).events ?? [];
+    const q = new URLSearchParams({ event: type, days: String(days), limit: String(PAGE), offset: String(offset), sort: "desc" });
+    const r = await brevoGet(q);
+    if (r.status === 401 || r.status === 403) return { refused: await refusal(r) };
+    const text = await r.text();
+    if (!r.ok) {
+      let detail = short(text);
+      try { const e = JSON.parse(text); detail = [e.code, e.message].filter(Boolean).join(": ") || detail; } catch { /* keep the text */ }
+      return { bad: { status: r.status, detail: detail || `HTTP ${r.status}` } };
+    }
+    let j: Row = {};
+    if (text.trim()) {
+      try { j = JSON.parse(text); } catch { return { bad: { status: r.status, detail: "Brevo answered with something that is not JSON: " + short(text).slice(0, 120) } }; }
+    }
+    const list: Row[] = Array.isArray(j.events) ? j.events : [];
     for (const e of list) {
       const em = String(e.email || "").toLowerCase();
       if (!want.has(em)) continue;
       if (!into.has(em)) into.set(em, []);
       into.get(em)!.push({ type, date: e.date, reason: e.reason || "" });
     }
-    if (!list.length) return false;
+    if (!list.length) return { more: false };
     offset += list.length;
   }
-  return true; // more pages than we read
+  return { more: true }; // more pages than we read
 }
 
 export async function handle(body: Row, auth: string): Promise<Result> {
@@ -147,21 +171,30 @@ export async function handle(body: Row, auth: string): Promise<Result> {
     .filter((p) => p.email && p.pass_email_sent_at);
   if (!people.length) return { ok: true, results: [] };
 
-  // From the day before the first email (Brevo keeps 90 days) to today.
+  // From the day before the first email to today. Brevo keeps 90 days. "days" counts in
+  // Brevo's own time zone, so there is no date to get wrong.
   const now = new Date();
   const first = Math.min(...people.map((p) => new Date(p.pass_email_sent_at).getTime()));
-  const start = new Date(Math.max(first - 86400000, now.getTime() - 89 * 86400000));
+  const days = Math.max(1, Math.min(90, Math.ceil((now.getTime() - first) / DAY) + 2));
   const want = new Set(people.map((p) => String(p.email).toLowerCase()));
   const found = new Map<string, Ev[]>();
+  const types = Object.keys(FINAL), skipped: string[] = [];
   let truncated = false;
-  for (const type of Object.keys(FINAL)) {
-    const r = await events(type, day(start), day(now), want, found);
-    if (typeof r === "object") {
-      console.error("email-status: Brevo refused", r.status, r.detail);
-      return { ...fail(r.error), reason: r.reason, detail: r.detail, key: KEY_INFO };
+  for (const type of types) {
+    const r = await events(type, days, want, found);
+    if ("refused" in r) {
+      console.error("email-status: Brevo refused", r.refused.status, r.refused.detail);
+      return { ...fail(r.refused.error), reason: r.refused.reason, detail: r.refused.detail, key: KEY_INFO };
     }
-    truncated ||= r;
+    if ("bad" in r) {
+      console.error("email-status: Brevo error for", type, r.bad.status, r.bad.detail);
+      // Brevo did not accept this one kind of event: leave it out rather than fail.
+      if (r.bad.status === 400 || r.bad.status === 404 || r.bad.status === 422) { skipped.push(`${type}: ${r.bad.detail}`); continue; }
+      return { ...fail("brevo_error"), detail: `Brevo ${r.bad.status} while reading ${type} events: ${r.bad.detail}`, key: KEY_INFO };
+    }
+    truncated ||= r.more;
   }
+  if (skipped.length === types.length) return { ...fail("brevo_error"), detail: `Brevo did not accept any request. ${skipped[0]}`, key: KEY_INFO };
 
   const results: Status[] = people.map((p) => {
     // Only events from (roughly) the last time Runsheet emailed this person count.
@@ -177,7 +210,7 @@ export async function handle(body: Row, auth: string): Promise<Result> {
     const why = REASON[last.type] + (last.reason && FINAL[last.type] === "bounced" ? ` (${last.reason})` : "");
     return { id: p.id, email: p.email, status: FINAL[last.type], reason: why, at: last.date };
   });
-  return { ok: true, results, truncated: truncated || undefined };
+  return { ok: true, results, truncated: truncated || undefined, skipped: skipped.length ? skipped : undefined };
 }
 
 Deno.serve(async (req) => {
@@ -189,10 +222,12 @@ Deno.serve(async (req) => {
   } catch {
     return reply(fail("bad_request"));
   }
+  const auth = req.headers.get("Authorization") ?? "";
   try {
-    return reply(await handle(body ?? {}, req.headers.get("Authorization") ?? ""));
+    return reply(await handle(body ?? {}, auth));
   } catch (e) {
     console.error("email-status", e);
-    return reply(fail("server_error"));
+    // Organizers see what went wrong, so it can be fixed without reading the logs.
+    return reply({ ...fail("server_error"), detail: isUser(auth) ? short(String((e as Error)?.message || e)) : undefined });
   }
 });
