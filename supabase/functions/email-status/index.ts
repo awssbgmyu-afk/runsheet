@@ -7,6 +7,8 @@
 //
 // index.html calls it, signed in as an organizer, with { event_id }.
 // It answers { ok, results: [{ id, email, status, reason, at }], truncated, error }.
+// Brevo lets this log be read only a few times a minute; when it says "too many requests",
+// the answer is { ok: false, error: "rate_limited", retry_in: seconds }.
 //   status "delivered"  Brevo handed the email to their inbox provider.
 //   status "bounced"    it was refused (wrong address, full mailbox that never cleared, blocked).
 //   status "waiting"    no final answer yet.
@@ -35,7 +37,7 @@ const CORS = {
 type Row = Record<string, any>;
 type Status = { id: string; email: string; status: "delivered" | "bounced" | "waiting"; reason: string; at: string | null };
 type Refusal = { error: string; reason: string; detail: string; status: number };
-type Result = { ok: boolean; results: Status[]; truncated?: boolean; skipped?: string[]; error?: string; reason?: string; detail?: string; key?: typeof KEY_INFO };
+type Result = { ok: boolean; results: Status[]; truncated?: boolean; retry_in?: number; error?: string; reason?: string; detail?: string; key?: typeof KEY_INFO };
 
 function reply(body: Result, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
@@ -110,34 +112,46 @@ const REASON: Record<string, string> = {
   softBounces: "Their mailbox is full or temporarily unavailable. Brevo keeps trying",
   deferred: "Their email provider delayed it. Brevo keeps trying",
 };
-const PAGE = 100, MAX_PAGES = 100;
+// Brevo allows very few requests a minute to its event log (5 a minute on some plans), so
+// all kinds of events are read together, in as few pages as possible.
+const PAGE = 2500, MAX_PAGES = 4;
 const DAY = 86400000;
 const short = (t: string) => t.replace(/\s+/g, " ").trim().slice(0, 300);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Brevo's event names, matched loosely ("hardBounces", "hard_bounce" and "hardBounce" alike).
+const norm = (t: unknown) => String(t || "").toLowerCase().replace(/[^a-z]/g, "").replace(/s$/, "");
+const KIND: Record<string, string> = {};
+for (const k of Object.keys(FINAL)) KIND[norm(k)] = k;
 
 type Ev = { type: string; date: string; reason: string };
-type Page = { more: boolean } | { refused: Refusal } | { bad: { status: number; detail: string } };
+type Read = { more: boolean } | { refused: Refusal } | { bad: { status: number; detail: string } } | { wait: number };
 
-// One Brevo request. Waits and tries again when Brevo says "too many requests" or has a
-// temporary problem.
+// One Brevo request. After "too many requests" it waits once if Brevo says the wait is short,
+// and it tries again after a temporary Brevo problem.
 async function brevoGet(q: URLSearchParams): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(`https://api.brevo.com/v3/smtp/statistics/events?${q}`, { headers: { "api-key": BREVO_KEY, accept: "application/json" } });
-    if ((r.status !== 429 && r.status < 500) || attempt >= 3) return r;
-    const wait = Number(r.headers.get("retry-after") || r.headers.get("x-sib-ratelimit-reset") || "");
-    await r.text().catch(() => "");
-    await sleep(Math.min(wait > 0 ? wait * 1000 : 1000 * 2 ** attempt, 8000));
+    if (r.status === 429 && attempt === 0) {
+      const reset = waitSeconds(r);
+      if (reset > 0 && reset <= 12) { await r.text().catch(() => ""); await sleep(reset * 1000 + 300); continue; }
+    }
+    if (r.status >= 500 && attempt < 2) { await r.text().catch(() => ""); await sleep(1000 * (attempt + 1)); continue; }
+    return r;
   }
 }
+function waitSeconds(r: Response): number {
+  const n = Number(r.headers.get("x-sib-ratelimit-reset") || r.headers.get("retry-after") || "");
+  return Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0;
+}
 
-// All events of one type for the wanted addresses. An empty answer means no events.
-async function events(type: string, days: number, want: Set<string>, into: Map<string, Ev[]>): Promise<Page> {
-  // Brevo may return fewer rows than asked for, so move on by what actually came back.
+// Every event in the period for the wanted addresses. An empty answer means no events.
+async function readEvents(days: number, want: Set<string>, into: Map<string, Ev[]>): Promise<Read> {
   let offset = 0;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const q = new URLSearchParams({ event: type, days: String(days), limit: String(PAGE), offset: String(offset), sort: "desc" });
+    const q = new URLSearchParams({ days: String(days), limit: String(PAGE), offset: String(offset), sort: "desc" });
     const r = await brevoGet(q);
     if (r.status === 401 || r.status === 403) return { refused: await refusal(r) };
+    if (r.status === 429) { const w = waitSeconds(r) || 60; await r.text().catch(() => ""); return { wait: w }; }
     const text = await r.text();
     if (!r.ok) {
       let detail = short(text);
@@ -150,12 +164,14 @@ async function events(type: string, days: number, want: Set<string>, into: Map<s
     }
     const list: Row[] = Array.isArray(j.events) ? j.events : [];
     for (const e of list) {
+      const type = KIND[norm(e.event)];
       const em = String(e.email || "").toLowerCase();
-      if (!want.has(em)) continue;
+      if (!type || !want.has(em)) continue;
       if (!into.has(em)) into.set(em, []);
       into.get(em)!.push({ type, date: e.date, reason: e.reason || "" });
     }
-    if (!list.length) return { more: false };
+    // A full page (or exactly 100 rows, in case Brevo caps pages lower) may have more after it.
+    if (list.length !== PAGE && list.length !== 100) return { more: false };
     offset += list.length;
   }
   return { more: true }; // more pages than we read
@@ -178,23 +194,17 @@ export async function handle(body: Row, auth: string): Promise<Result> {
   const days = Math.max(1, Math.min(90, Math.ceil((now.getTime() - first) / DAY) + 2));
   const want = new Set(people.map((p) => String(p.email).toLowerCase()));
   const found = new Map<string, Ev[]>();
-  const types = Object.keys(FINAL), skipped: string[] = [];
-  let truncated = false;
-  for (const type of types) {
-    const r = await events(type, days, want, found);
-    if ("refused" in r) {
-      console.error("email-status: Brevo refused", r.refused.status, r.refused.detail);
-      return { ...fail(r.refused.error), reason: r.refused.reason, detail: r.refused.detail, key: KEY_INFO };
-    }
-    if ("bad" in r) {
-      console.error("email-status: Brevo error for", type, r.bad.status, r.bad.detail);
-      // Brevo did not accept this one kind of event: leave it out rather than fail.
-      if (r.bad.status === 400 || r.bad.status === 404 || r.bad.status === 422) { skipped.push(`${type}: ${r.bad.detail}`); continue; }
-      return { ...fail("brevo_error"), detail: `Brevo ${r.bad.status} while reading ${type} events: ${r.bad.detail}`, key: KEY_INFO };
-    }
-    truncated ||= r.more;
+  const r = await readEvents(days, want, found);
+  if ("refused" in r) {
+    console.error("email-status: Brevo refused", r.refused.status, r.refused.detail);
+    return { ...fail(r.refused.error), reason: r.refused.reason, detail: r.refused.detail, key: KEY_INFO };
   }
-  if (skipped.length === types.length) return { ...fail("brevo_error"), detail: `Brevo did not accept any request. ${skipped[0]}`, key: KEY_INFO };
+  if ("wait" in r) return { ...fail("rate_limited"), retry_in: r.wait };
+  if ("bad" in r) {
+    console.error("email-status: Brevo error", r.bad.status, r.bad.detail);
+    return { ...fail("brevo_error"), detail: `Brevo ${r.bad.status} while reading the email log: ${r.bad.detail}`, key: KEY_INFO };
+  }
+  const truncated = r.more;
 
   const results: Status[] = people.map((p) => {
     // Only events from (roughly) the last time Runsheet emailed this person count.
@@ -210,7 +220,7 @@ export async function handle(body: Row, auth: string): Promise<Result> {
     const why = REASON[last.type] + (last.reason && FINAL[last.type] === "bounced" ? ` (${last.reason})` : "");
     return { id: p.id, email: p.email, status: FINAL[last.type], reason: why, at: last.date };
   });
-  return { ok: true, results, truncated: truncated || undefined, skipped: skipped.length ? skipped : undefined };
+  return { ok: true, results, truncated: truncated || undefined };
 }
 
 Deno.serve(async (req) => {
