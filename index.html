@@ -85,6 +85,13 @@ h1.title{font-size:clamp(40px,8vw,64px);line-height:.95}
 .search{max-width:320px}
 
 .count{display:flex;align-items:flex-end;gap:16px;margin-bottom:22px}
+.mstats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0 14px}
+.mstats div{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg)}
+.mstats b{display:block;font:800 34px/1 var(--disp);margin-bottom:4px}
+.mstats span{font-size:13.5px;color:var(--ink2);line-height:1.3;display:block}
+.mstats .good b{color:var(--ok)}.mstats .bad b{color:var(--flag)}
+.mfails{border-top:1px solid var(--line);margin-top:12px;max-height:360px;overflow:auto}
+.mfails .hit small{white-space:normal}
 .count .n{font:800 clamp(96px,22vw,168px)/.8 var(--disp);letter-spacing:-.02em}
 .count .t{padding-bottom:6px;font-size:18px;line-height:1.35;color:var(--ink2)}
 .hit{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line)}
@@ -226,7 +233,7 @@ function nameIssue(n){return String(n||'').trim().length<2?'Name is missing':''}
 var S={ready:false,user:null,uid:null,r:{name:'home',arg:''},authMode:'in',authMsg:'',
   events:[],loading:false,ev:null,teams:[],people:[],judges:[],scores:[],tab:'people',open:{},q:'',cq:'',fcount:5,
   chan:null,modal:null,critDraft:null,assign:[],cview:'missing',justRegistered:'',mail:'',remDraft:null,certDraft:null,res:undefined,
-  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null,lq:'',lview:'todo',scanMode:'checkin',hasKind:true,pubWS:false,passWS:false,cert:undefined,share:null};
+  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null,lq:'',lview:'todo',scanMode:'checkin',hasKind:true,pubWS:false,passWS:false,cert:undefined,share:null,delivery:null,lastSend:null,sending:false};
 var app=$('app'),ov=$('ov');
 
 /* ---------- routing ---------- */
@@ -274,7 +281,7 @@ async function bootEvent(id){
   S.loading=false;
   if(!r[0].data){toast('That event was not found, or you do not have access.');go('#/');return}
   S.ev=r[0].data;S.teams=r[1].data||[];S.people=r[2].data||[];S.judges=r[3].data||[];S.scores=r[4].data||[];S.assign=r[5].data||[];
-  S.critDraft=null;S.certDraft=null;S.remDraft=null;S.fcount=S.ev.finalist_count;
+  S.critDraft=null;S.certDraft=null;S.remDraft=null;S.fcount=S.ev.finalist_count;S.delivery=null;S.lastSend=null;S.sending=false;
   subscribe(id);render();
   syncSiteUrl();
 }
@@ -463,16 +470,114 @@ function statusOf(p){
   if(p.checked_in_at)return '<span class="okt">Here since '+fmtTime(p.checked_in_at)+'</span>';
   return '';
 }
+/* ---------- emails: who got them ----------
+   "Sent" means Brevo accepted the email. "Check delivery" asks Brevo (through the email-status
+   function) whether it reached the inbox provider or bounced. */
+function lc(v){return String(v||'').trim().toLowerCase()}
+function mailState(p){
+  var iss=emailIssue(p.email);
+  if(!p.email)return {k:'bad',why:'No email address'};
+  if(!p.pass_email_sent_at){
+    if(/missing|not valid/.test(iss))return {k:'bad',why:iss};
+    var tried=S.lastSend&&S.lastSend.ids[p.id];
+    return {k:'bad',send:true,why:tried?'Sending failed'+(S.lastSend.err?' ('+S.lastSend.err+')':'')+'. Check the address and send again.':'Not emailed yet'+(iss?'. '+iss:'')};
+  }
+  var d=S.delivery&&S.delivery.byId[p.id];
+  if(d&&d.email===lc(p.email)&&d.sent===p.pass_email_sent_at){
+    if(d.status==='delivered')return {k:'ok',why:d.reason};
+    if(d.status==='bounced')return {k:'bad',send:true,why:'Did not arrive: '+d.reason};
+    return {k:'wait',why:d.reason};
+  }
+  if(iss)return {k:'check',send:true,why:'Sent, but check the address: '+iss};
+  return {k:'sent',why:'Sent'};
+}
+function mailLabel(p){
+  var m=mailState(p);
+  if(m.k==='ok')return '<span class="okt">Delivered</span>';
+  if(m.k==='bad')return '<span class="flagtxt">'+(p.pass_email_sent_at?'Email did not arrive':'Not emailed')+'</span>';
+  if(m.k==='wait')return '<span class="sm">Email on its way</span>';
+  return '<span class="sm">'+(p.pass_email_sent_at?(isWS()?'Ticket sent':'Emailed'):(isWS()?'Ticket not sent':'Not emailed'))+'</span>';
+}
+function pct(a,b){return b?Math.round(a/b*100)+'%':'0%'}
+function mailPanel(){
+  var all=S.people,total=all.length;if(!total)return '';
+  var st=all.map(function(p){return {p:p,m:mailState(p)}});
+  var sent=all.filter(function(p){return p.pass_email_sent_at}).length;
+  var ok=st.filter(function(x){return x.m.k==='ok'}).length,wait=st.filter(function(x){return x.m.k==='wait'}).length;
+  var bad=st.filter(function(x){return x.m.k==='bad'||x.m.k==='check'});
+  var todo=all.filter(function(p){return p.email&&!p.pass_email_sent_at}).length;
+  var what=isWS()?'ticket':'pass link';
+  var tiles='<div class="mstats"><div class="'+(sent===total?'good':'')+'"><b>'+sent+'</b><span>of '+total+' emailed ('+pct(sent,total)+')</span></div>'+
+    '<div class="'+(S.delivery&&ok===total?'good':'')+'"><b>'+(S.delivery?ok:'&ndash;')+'</b><span>'+(S.delivery?'delivered ('+pct(ok,total)+')':'delivered. Click Check delivery to see')+'</span></div>'+
+    '<div class="'+(bad.length?'bad':'good')+'"><b>'+bad.length+'</b><span>did not get it'+(bad.length?', see below':'')+'</span></div>'+
+    (wait?'<div><b>'+wait+'</b><span>on the way</span></div>':'')+'</div>';
+  var note=S.delivery?'<p class="small" style="margin:0 0 10px">Checked with Brevo at '+fmtTime(S.delivery.at)+'.'+(S.delivery.truncated?' Your Brevo account has a lot of email activity, so some very old emails may not be counted.':'')+'</p>':'';
+  var btns='<div class="row">'+
+    (todo?'<button class="btn primary" data-a="bulksend"'+(S.sending?' disabled':'')+'>'+(S.sending?'Sending...':'Email '+plural(todo,'person','people')+' not emailed yet')+'</button>':'')+
+    (sent?'<button class="btn" data-a="checkdelivery">Check delivery</button>':'')+'</div>';
+  var list=bad.length?'<div class="mfails" aria-label="People who did not get the email">'+bad.map(function(x){
+    var p=x.p;
+    return '<div class="hit"><div><b>'+esc(p.name||'(no name)')+'</b><small>'+esc((p.email?p.email+'. ':'')+x.m.why)+'</small></div><div class="row" style="gap:6px;flex-wrap:nowrap;white-space:nowrap">'+
+      '<button class="btn small" data-a="fixmail" data-id="'+p.id+'">'+(p.email?'Fix email':'Add email')+'</button>'+
+      (x.m.send&&p.email&&!/missing|not valid/.test(emailIssue(p.email))?'<button class="btn small primary" data-a="emailone" data-id="'+p.id+'">'+(p.pass_email_sent_at?'Send again':'Send')+'</button>':'')+'</div></div>';
+  }).join('')+'</div>':'';
+  return '<div class="box" id="mailbox"><b>Emails</b><p class="hint">Everyone gets their '+what+' by email. Emails do not go out by themselves after importing a sheet: click the button below when you are ready.</p>'+tiles+note+btns+list+'</div>';
+}
+function mailErr(d,ws){
+  if(d.error==='email_not_configured')return 'Email is not set up yet. Add your email key in Supabase first.';
+  if(d.error==='site_not_set')return 'Set your website address in Setup first, then try again.';
+  if(d.error==='not_allowed')return 'You are not allowed to send emails for this event.';
+  if(ws&&d.ok===false&&!d.sent&&!d.failed&&d.error)return d.error==='sender_missing'?'Add and verify a sender email address in Brevo first, then try again.':d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':'Could not send the emails ('+d.error+'). Check the send-ticket logs in Supabase.';
+  return '';
+}
+/* Emails everyone who has not been emailed, in as many rounds as the email function needs,
+   then shows who got it and who did not. */
+async function bulkSend(ask){
+  var todo=S.people.filter(function(p){return p.email&&!p.pass_email_sent_at});
+  if(!todo.length){toast('Everyone with an email address has been emailed.');return}
+  if(!(await ensureSiteUrl()))return;
+  if(ask&&!window.confirm('Email '+plural(todo.length,'person','people')+' now?'+(S.people.some(function(p){return p.pass_email_sent_at})?' People who were already emailed do not get it again.':'')))return;
+  var ws=isWS(),ids={},sent=0,err='',stop='',fallback=false;
+  todo.forEach(function(p){ids[p.id]=1});
+  S.modal=null;S.sending=true;render();
+  for(var round=0;round<30;round++){
+    toast('Sending emails... '+Math.min(sent,todo.length)+' of '+todo.length+' done');
+    var r=ws?await sendTickets({event_id:S.ev.id}):await sb.functions.invoke('send-pass',{body:{event_id:S.ev.id}});
+    var d=r.data||{};
+    if(r.error){stop='Could not reach the email service. Please try again.';break}
+    var me=mailErr(d,ws);if(me){stop=me;break}
+    sent+=d.sent||0;err=err||d.error||'';fallback=fallback||!!r.fallback;
+    if(!d.remaining||!d.sent)break;
+  }
+  var pr=await loadPeople(S.ev.id);if(pr.data)S.people=pr.data;
+  S.sending=false;S.lastSend={ids:ids,err:err,at:Date.now()};
+  var got=S.people.filter(function(p){return ids[p.id]&&p.pass_email_sent_at}).length;
+  if(stop&&!got){render();toast(stop);return}
+  S.modal={type:'sendreport',ids:ids,total:todo.length,got:got,stop:stop,fallback:fallback,fresh:true};
+  render();toast('Sent '+got+' of '+todo.length+'.');
+}
+async function checkDelivery(){
+  toast('Asking Brevo who received the emails...');
+  var r=await sb.functions.invoke('email-status',{body:{event_id:S.ev.id}});
+  if(r.error){toast(fnMissing(r.error)?'Check delivery is not set up yet. Deploy the email-status function (see the README in GitHub).':'Could not reach the email service. Please try again.');return}
+  var d=r.data||{};
+  if(!d.ok){toast(d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':d.error==='email_not_configured'?'Email is not set up yet. Add your email key in Supabase first.':d.error==='not_allowed'?'You are not allowed to check emails for this event.':'Could not check delivery ('+(d.error||'unknown error')+').');return}
+  var by={};
+  (d.results||[]).forEach(function(x){var p=findPerson(x.id);if(p)by[x.id]={status:x.status,reason:x.reason,at:x.at,email:lc(x.email),sent:p.pass_email_sent_at}});
+  S.delivery={at:new Date().toISOString(),byId:by,truncated:!!d.truncated};
+  if(S.modal&&S.modal.type==='sendreport')S.modal=null;
+  render();
+  var st=S.people.map(mailState),ok=st.filter(function(m){return m.k==='ok'}).length,bad=st.filter(function(m){return m.k==='bad'||m.k==='check'}).length,wait=st.filter(function(m){return m.k==='wait'}).length;
+  toast('Delivered to '+ok+' of '+S.people.length+'.'+(bad?' '+bad+' did not get it.':'')+(wait?' '+wait+' still on the way.':''));
+}
 function wsPeopleTab(){
   var e=S.ev, q=S.q.trim().toLowerCase(), dupes=emailDupes();
   var list=S.people.filter(function(p){
     return !q||((p.name||'')+' '+(p.email||'')+' '+p.pass_code+' '+orgOf(p)).toLowerCase().indexOf(q)>-1;
   });
-  var unsent=S.people.filter(function(p){return p.email&&!p.pass_email_sent_at}).length;
-  var emailLine='<p class="small" style="margin-top:8px">'+(unsent?plural(unsent,'participant has','participants have')+' not been sent their ticket yet. <button class="link" data-a="emailtickets">Email tickets now</button>':(S.people.length?'Everyone with an email address has been sent their ticket.':''))+'</p>';
   var rows=list.map(function(p){
     var open=!!S.open[p.id],iss=[nameIssue(p.name),emailIssue(p.email),phoneIssue(p.phone)].filter(Boolean).length;
-    var head='<button class="itemhead" data-a="toggle" data-id="'+p.id+'" aria-expanded="'+open+'"><span><span class="nm">'+esc(p.name||'(no name)')+'</span><br><span class="sm">'+esc([orgOf(p),p.email,p.pass_code].filter(Boolean).join(', '))+'</span></span><span>'+(iss?'<span class="flagtxt">'+iss+' to fix</span>':statusOf(p)||'<span class="sm">'+(p.pass_email_sent_at?'Ticket sent':'Ticket not sent')+'</span>')+'</span></button>';
+    var head='<button class="itemhead" data-a="toggle" data-id="'+p.id+'" aria-expanded="'+open+'"><span><span class="nm">'+esc(p.name||'(no name)')+'</span><br><span class="sm">'+esc([orgOf(p),p.email,p.pass_code].filter(Boolean).join(', '))+'</span></span><span>'+(iss?'<span class="flagtxt">'+iss+' to fix</span>':statusOf(p)||mailLabel(p))+'</span></button>';
     var body='';
     if(open){
       var f=function(k,type,issue){return '<div><input class="in'+(issue?' bad':'')+'" data-edit="1" data-c="pf" data-pid="'+p.id+'" data-f="'+k+'" type="'+type+'" value="'+esc(p[k])+'" aria-label="'+k+' of '+esc(p.name||'participant')+'"><div class="msg">'+esc(issue)+'</div></div>'};
@@ -484,7 +589,7 @@ function wsPeopleTab(){
   }).join('');
   return '<div class="box"><b>Registration link</b><p class="hint">Optional. Share it if people should sign up themselves. Each person sees only the form and their own ticket.</p>'+
     '<div class="linkrow"><input class="in" id="applylink" readonly value="'+esc(applyLink())+'" aria-label="Registration link"><button class="btn primary" data-a="copyapply">Copy link</button></div>'+
-    '<p class="small" style="margin-top:12px">'+(e.reg_open?'Registration is open. <button class="link" data-a="toggleReg">Close it</button>':'Registration is closed. <button class="link" data-a="toggleReg">Open it again</button>')+'</p>'+emailLine+'</div>'+
+    '<p class="small" style="margin-top:12px">'+(e.reg_open?'Registration is open. <button class="link" data-a="toggleReg">Close it</button>':'Registration is closed. <button class="link" data-a="toggleReg">Open it again</button>')+'</p></div>'+mailPanel()+
     '<div class="row" style="margin-bottom:12px"><input class="in search" id="q" data-i="q" type="search" placeholder="Search name, email or ticket code" aria-label="Search participants" value="'+esc(S.q)+'"><span class="grow"></span><button class="btn small" data-a="import">Import from a sheet</button><button class="btn small" data-a="addws">Add a participant</button><button class="btn small" data-a="export">Download CSV</button></div>'+
     (rows?'<div class="list">'+rows+'</div>':'<p class="empty">'+(S.people.length?'Nobody matches your search.':'No participants yet. Import them from a sheet, add them one by one, or share the registration link.')+'</p>');
 }
@@ -495,8 +600,6 @@ function peopleTab(){
     return (t.name+' '+teamPeople(t.id).map(function(p){return p.name+' '+p.email}).join(' ')).toLowerCase().indexOf(q)>-1;
   });
   var dupes=emailDupes();
-  var unsent=S.people.filter(function(p){return p.email&&!p.pass_email_sent_at}).length;
-  var emailLine='<p class="small" style="margin-top:8px">'+(unsent?plural(unsent,'person has','people have')+' not been emailed their pass link yet. <button class="link" data-a="emailall">Email pass links now</button>':(S.people.length?'Everyone with an email address has been emailed their pass link.':''))+'</p>';
   var rows=teams.map(function(t){
     var ps=teamPeople(t.id), bad=teamIssueCount(t), open=!!S.open[t.id];
     var inn=ps.filter(function(p){return p.checked_in_at}).length;
@@ -513,7 +616,7 @@ function peopleTab(){
   }).join('');
   return '<div class="box"><b>Registration link</b><p class="hint">Send this to participants. They only see the registration form and their own team\'s pass.</p>'+
     '<div class="linkrow"><input class="in" id="applylink" readonly value="'+esc(applyLink())+'" aria-label="Registration link"><button class="btn primary" data-a="copyapply">Copy link</button></div>'+
-    '<p class="small" style="margin-top:12px">'+(e.reg_open?'Registration is open. <button class="link" data-a="toggleReg">Close it</button>':'Registration is closed. <button class="link" data-a="toggleReg">Open it again</button>')+'</p>'+emailLine+'</div>'+
+    '<p class="small" style="margin-top:12px">'+(e.reg_open?'Registration is open. <button class="link" data-a="toggleReg">Close it</button>':'Registration is closed. <button class="link" data-a="toggleReg">Open it again</button>')+'</p></div>'+mailPanel()+
     '<div class="row" style="margin-bottom:12px"><input class="in search" id="q" data-i="q" type="search" placeholder="Search teams or people" aria-label="Search teams or people" value="'+esc(S.q)+'"><span class="grow"></span><button class="btn small" data-a="import">Import from a sheet</button><button class="btn small" data-a="export">Download CSV</button></div>'+
     (rows?'<div class="list">'+rows+'</div>':'<p class="empty">'+(S.teams.length?'No teams match your search.':'No registrations yet. They will appear here as soon as someone registers.')+'</p>');
 }
@@ -1203,6 +1306,22 @@ function modal(){
     var awf=function(k,label,type){return '<div class="fld"><label for="aw-'+k+'">'+label+'</label><input class="in" id="aw-'+k+'" type="'+type+'" autocomplete="off"'+(k==='org'?' data-enter="doaddws"':'')+'></div>'};
     b='<h2>Add a participant</h2>'+awf('name','Full name','text')+awf('email','Email','email')+awf('phone','Mobile number (optional)','tel')+awf('org','University or organisation (optional)','text')+'<p class="msg" id="aw-msg"></p><div class="srow"><button class="btn primary" data-a="doaddws" id="awbtn">Add participant</button><button class="btn" data-a="close">Cancel</button></div>';
   }
+  else if(m.type==='imported'){
+    var ir=m.res,un=S.people.filter(function(p){return p.email&&!p.pass_email_sent_at}).length,noe=S.people.filter(function(p){return !p.email}).length;
+    b='<h2>Sheet imported</h2><p style="margin:6px 0">'+(ir.ws?'Added '+plural(ir.p,'participant')+'.':'Added '+plural(ir.t,'team')+' and '+plural(ir.p,'person','people')+'.')+(ir.s?' Skipped '+ir.s+(ir.ws?' (already registered, or no name and email).':' (duplicate emails or bad rows).'):'')+'</p>'+
+      (un?'<p style="margin:6px 0"><b>'+plural(un,'person has','people have')+' not been emailed yet.</b> Nobody is emailed until you click the button.</p>':'<p style="margin:6px 0">Everyone with an email address has already been emailed.</p>')+
+      (noe?'<p class="hint">'+plural(noe,'person has','people have')+' no email address. Add them on the Participants page.</p>':'')+
+      '<div class="srow">'+(un?'<button class="btn primary" data-a="bulksend" data-v="now">Email '+plural(un,'person','people')+' now</button>':'')+'<button class="btn" data-a="close">'+(un?'Later':'Close')+'</button></div>';
+  }
+  else if(m.type==='sendreport'){
+    var fails=S.people.filter(function(p){return m.ids[p.id]&&!p.pass_email_sent_at});
+    b='<h2>Emails sent</h2><div class="mstats"><div class="'+(m.got===m.total?'good':'')+'"><b>'+m.got+'</b><span>of '+m.total+' sent ('+pct(m.got,m.total)+')</span></div><div class="'+(fails.length?'bad':'good')+'"><b>'+fails.length+'</b><span>not sent</span></div></div>'+
+      (fails.length?'<p style="margin:6px 0"><b>These people did not get the email:</b></p><div class="mfails">'+fails.map(function(p){return '<div class="hit"><div><b>'+esc(p.name||'(no name)')+'</b><small>'+esc((p.email?p.email+'. ':'')+mailState(p).why)+'</small></div></div>'}).join('')+'</div>':'')+
+      (m.stop?'<p class="note flag">'+esc(m.stop)+'</p>':'')+
+      (m.fallback?'<p class="note">These emails have a link to the ticket but no QR code. Set up send-ticket (see the README) to include it.</p>':'')+
+      '<p class="hint" style="margin-top:10px">Sent means Brevo accepted the email. A few minutes from now, click <b>Check delivery</b> to see who actually received it.</p>'+
+      '<div class="srow"><button class="btn primary" data-a="close">Done</button><button class="btn" data-a="checkdelivery">Check delivery now</button></div>';
+  }
   else if(m.type==='text')b='<h2>'+esc(m.title)+'</h2><textarea id="txt" readonly aria-label="'+esc(m.title)+'">'+esc(m.text)+'</textarea><div class="srow"><button class="btn primary" data-a="copytxt">Copy</button><button class="btn" data-a="close">Close</button></div>';
   else if(m.type==='assign'){
     var aj=S.judges.filter(function(x){return x.id===m.jid})[0]||{name:''};
@@ -1465,8 +1584,7 @@ async function act(a,el,ev){
       var res=await importCSV(($('imp')||{}).value,function(i,n){var b=$('impbtn');if(b)b.textContent='Importing '+i+' of '+n+'...'});
       if(res.err){if(btn){btn.disabled=false;btn.textContent='Import'}toast(res.err);return}
       S.modal=null;await reloadTeamsAndEvent();
-      if(res.ws)toast('Added '+plural(res.p,'participant')+(res.s?'. Skipped '+res.s+' (already registered, or no name and email).':'.')+(res.p?' Now click "Email tickets now" to send their tickets.':''));
-      else toast('Added '+plural(res.t,'team')+' and '+plural(res.p,'person','people')+(res.s?'. Skipped '+res.s+' (duplicate emails or bad rows).':'. Check any rows marked to fix.'));break;
+      S.modal={type:'imported',res:res,fresh:true};break;
     }
     case 'export':{
       var csv=exportCSV();
@@ -1598,8 +1716,16 @@ async function act(a,el,ev){
       if(sr.error||!(sr.data&&sr.data.ok)){toast((sr.data&&sr.data.error)||errMsg(sr.error));return}
       S.modal=null;S.sheet=null;await loadJudge(S.r.arg);toast('Score saved for '+sm.name);return;
     }
-    case 'emailall':case 'emailone':case 'emailtickets':{
-      var eb={event_id:S.ev.id};if(a==='emailone')eb.participant_id=id;
+    case 'bulksend':case 'emailall':case 'emailtickets':await bulkSend(v!=='now');return;
+    case 'checkdelivery':await checkDelivery();return;
+    case 'fixmail':{
+      var fm=findPerson(id);if(!fm)return;
+      S.modal=null;S.tab='people';S.q=fm.email||fm.name||'';S.open[isWS()?fm.id:fm.team_id]=true;render();
+      var fi=document.querySelector('[data-pid="'+fm.id+'"][data-f="email"]');if(fi){fi.focus();try{fi.select()}catch(e){}}
+      return;
+    }
+    case 'emailone':{
+      var eb={event_id:S.ev.id};eb.participant_id=id;
       if(!(await ensureSiteUrl()))return;
       var wsm=isWS();
       toast(wsm?'Sending tickets...':'Sending emails...');
@@ -1609,7 +1735,7 @@ async function act(a,el,ev){
       if(ed.error==='email_not_configured'){toast('Email is not set up yet. Add your email key in Supabase first.');return}
       if(ed.error==='site_not_set'){toast('Set your website address in Setup first, then try again.');return}
       if(ed.error==='not_allowed'){toast('You are not allowed to send emails for this event.');return}
-      if(wsm&&ed.ok===false&&!ed.sent&&!ed.failed&&ed.error){toast(ed.error==='sender_missing'?'Add and verify a sender email address in Brevo first, then try again.':ed.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':'Could not send the tickets ('+ed.error+'). Check the send-ticket logs in Supabase.');return}
+      var mer=mailErr(ed,wsm);if(mer){toast(mer);return}
       var pr=await loadPeople(S.ev.id);
       if(pr.data)S.people=pr.data;
       toast((ed.sent?'Sent '+plural(ed.sent,wsm?'ticket':'email')+(ed.failed?'. '+ed.failed+' failed: '+(ed.error||'unknown error')+'.':'.'):(ed.failed?'Could not send: '+(ed.error||'unknown error'):'Nothing to send.'))+
@@ -1762,10 +1888,15 @@ document.addEventListener('change',async function(e){
     var p=findPerson(t.dataset.pid);if(!p)return;
     var f=t.dataset.f,val=t.value.trim();
     if(f==='email')val=val.toLowerCase();
-    var r=await sb.from('participants').update((function(){var o={};o[f]=val;return o})()).eq('id',p.id).select('id');
+    var upd={};upd[f]=val;
+    var reset=f==='email'&&val!==lc(p.email)&&!!p.pass_email_sent_at;
+    if(reset)upd.pass_email_sent_at=null;
+    var r=await sb.from('participants').update(upd).eq('id',p.id).select('id');
+    if(r.error&&reset&&!/duplicate|unique/i.test(r.error.message||'')){reset=false;delete upd.pass_email_sent_at;r=await sb.from('participants').update(upd).eq('id',p.id).select('id')}
     if(r.error){toast(/duplicate|unique/i.test(r.error.message)?'That email is already used by someone else in this event.':errMsg(r.error));t.value=p[f];return}
     if(noRows(r)){toast(NOT_SAVED);t.value=p[f];return}
-    p[f]=val;dirty=false;render();
+    p[f]=val;if(reset){p.pass_email_sent_at=null;toast('Saved. '+(p.name||'They')+' has not been emailed at the new address yet.')}
+    dirty=false;render();
   }else if(c==='evf'){
     var f2=t.dataset.f,o={},val2=t.value;
     if(f2==='min_team'||f2==='max_team')val2=clamp(parseInt(val2,10)||1,1,10);

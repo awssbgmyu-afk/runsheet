@@ -37,10 +37,11 @@
     ['send-ticket', { event_id: '00000000-0000-4000-8000-000000000000' }],
     ['send-ticket', { token: '00000000-0000-4000-8000-000000000000' }],
     ['send-certificates', { event_id: '00000000-0000-4000-8000-000000000000', participant_ids: ['00000000-0000-4000-8000-000000000000'] }],
+    ['email-status', { event_id: '00000000-0000-4000-8000-000000000000' }],
   ]) {
     const r = await sb.functions.invoke(fn, { body });
     const d = r.data || {};
-    add(fn + (body.token ? ' with a fake ticket link' : ' while signed out'), !d.sent, r.error ? 'rejected: ' + (r.error.context && r.error.context.status || r.error.message) : JSON.stringify(d));
+    add(fn + (body.token ? ' with a fake ticket link' : ' while signed out'), !d.sent && !(d.results && d.results.length), r.error ? 'rejected: ' + (r.error.context && r.error.context.status || r.error.message) : JSON.stringify(d));
   }
   // 4. Workshops and lunch need supabase/migrations/20270102_workshops_and_lunch.sql.
   const k = await sb.rpc('event_kind_for_slug', { p_slug: 'does-not-exist-123' });

@@ -1,0 +1,171 @@
+// Supabase Edge Function: email-status
+//
+// Tells the organizer who actually received their email. It asks Brevo what happened to the
+// emails sent to this event's participants (delivered, bounced, blocked or still waiting)
+// and answers per participant. It covers every Runsheet email sent through your Brevo
+// account: tickets, pass links, reminders and certificates.
+//
+// index.html calls it, signed in as an organizer, with { event_id }.
+// It answers { ok, results: [{ id, email, status, reason, at }], truncated, error }.
+//   status "delivered"  Brevo handed the email to their inbox provider.
+//   status "bounced"    it was refused (wrong address, full mailbox that never cleared, blocked).
+//   status "waiting"    no final answer yet.
+//
+// Secrets: BREVO_API_KEY, the same as the email functions.
+
+const env = (k: string) => Deno.env.get(k) ?? "";
+const SUPABASE_URL = env("SUPABASE_URL");
+const ANON_KEY = env("SUPABASE_ANON_KEY");
+const BREVO_KEY = env("BREVO_API_KEY") || env("BREVO_KEY") || env("SENDINBLUE_API_KEY");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+type Row = Record<string, any>;
+type Status = { id: string; email: string; status: "delivered" | "bounced" | "waiting"; reason: string; at: string | null };
+type Result = { ok: boolean; results: Status[]; truncated?: boolean; error?: string };
+
+function reply(body: Result, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+}
+const fail = (error: string): Result => ({ ok: false, results: [], error });
+
+// Database access through the Supabase REST API, with the organizer's own login, so row level
+// security decides what they may read. This function never writes to the database.
+async function db(path: string, auth: string, init: RequestInit = {}): Promise<Row[]> {
+  const key = ANON_KEY;
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...init,
+    headers: {
+      apikey: key,
+      Authorization: auth,
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
+  });
+  if (!r.ok) throw new Error(`database ${r.status}: ${await r.text()}`);
+  const text = await r.text();
+  return text ? JSON.parse(text) : [];
+}
+
+// True when the Authorization header carries a signed-in user, not just the public key.
+// Supabase has already checked the signature before the function runs.
+function isUser(auth: string): boolean {
+  try {
+    const part = auth.replace(/^Bearer\s+/i, "").split(".")[1];
+    const claims = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
+    return !!claims.sub && claims.role === "authenticated";
+  } catch {
+    return false;
+  }
+}
+
+// Brevo event types that decide whether an email arrived. "opened" and "clicks" are left out
+// on purpose: many email apps open emails automatically, so they say little.
+const FINAL: Record<string, "delivered" | "bounced" | "waiting"> = {
+  delivered: "delivered",
+  spam: "delivered",
+  hardBounces: "bounced",
+  invalid: "bounced",
+  blocked: "bounced",
+  error: "bounced",
+  softBounces: "waiting",
+  deferred: "waiting",
+};
+const REASON: Record<string, string> = {
+  delivered: "Delivered",
+  spam: "Delivered, but they marked it as spam",
+  hardBounces: "The address does not exist or refuses email",
+  invalid: "The email address is not valid",
+  blocked: "Brevo blocked it, because this address bounced or unsubscribed before",
+  error: "Brevo could not send it",
+  softBounces: "Their mailbox is full or temporarily unavailable. Brevo keeps trying",
+  deferred: "Their email provider delayed it. Brevo keeps trying",
+};
+const PAGE = 500, MAX_PAGES = 20;
+const day = (d: Date) => d.toISOString().slice(0, 10);
+
+type Ev = { type: string; date: string; reason: string };
+
+// All events of one type in the date range for the wanted addresses.
+async function events(type: string, start: string, end: string, want: Set<string>, into: Map<string, Ev[]>): Promise<boolean | string> {
+  // Brevo may return fewer rows than asked for, so move on by what actually came back.
+  let offset = 0;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const q = new URLSearchParams({ event: type, startDate: start, endDate: end, limit: String(PAGE), offset: String(offset), sort: "desc" });
+    const r = await fetch(`https://api.brevo.com/v3/smtp/statistics/events?${q}`, { headers: { "api-key": BREVO_KEY, accept: "application/json" } });
+    if (r.status === 401 || r.status === 403) return "brevo_key_rejected";
+    if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
+    const list: Row[] = (await r.json()).events ?? [];
+    for (const e of list) {
+      const em = String(e.email || "").toLowerCase();
+      if (!want.has(em)) continue;
+      if (!into.has(em)) into.set(em, []);
+      into.get(em)!.push({ type, date: e.date, reason: e.reason || "" });
+    }
+    if (!list.length) return false;
+    offset += list.length;
+  }
+  return true; // more pages than we read
+}
+
+export async function handle(body: Row, auth: string): Promise<Result> {
+  if (!BREVO_KEY) return fail("email_not_configured");
+  if (!isUser(auth)) return fail("not_allowed");
+  if (typeof body.event_id !== "string" || !UUID.test(body.event_id)) return fail("bad_request");
+  const ev = (await db(`events?id=eq.${body.event_id}&select=id`, auth))[0];
+  if (!ev) return fail("not_allowed");
+  const people = (await db(`participants?event_id=eq.${ev.id}&select=id,email,pass_email_sent_at`, auth))
+    .filter((p) => p.email && p.pass_email_sent_at);
+  if (!people.length) return { ok: true, results: [] };
+
+  // From the day before the first email (Brevo keeps 90 days) to today.
+  const now = new Date();
+  const first = Math.min(...people.map((p) => new Date(p.pass_email_sent_at).getTime()));
+  const start = new Date(Math.max(first - 86400000, now.getTime() - 89 * 86400000));
+  const want = new Set(people.map((p) => String(p.email).toLowerCase()));
+  const found = new Map<string, Ev[]>();
+  let truncated = false;
+  for (const type of Object.keys(FINAL)) {
+    const r = await events(type, day(start), day(now), want, found);
+    if (typeof r === "string") return fail(r);
+    truncated ||= r;
+  }
+
+  const results: Status[] = people.map((p) => {
+    // Only events from (roughly) the last time Runsheet emailed this person count.
+    const since = new Date(p.pass_email_sent_at).getTime() - 3600000;
+    const mine = (found.get(String(p.email).toLowerCase()) ?? [])
+      .filter((e) => new Date(e.date).getTime() >= since)
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    const last = mine[0];
+    if (!last) {
+      const recent = now.getTime() - new Date(p.pass_email_sent_at).getTime() < 30 * 60000;
+      return { id: p.id, email: p.email, status: "waiting", reason: recent ? "Sent a few minutes ago. Check again soon" : "Brevo has no news about this email yet", at: null };
+    }
+    const why = REASON[last.type] + (last.reason && FINAL[last.type] === "bounced" ? ` (${last.reason})` : "");
+    return { id: p.id, email: p.email, status: FINAL[last.type], reason: why, at: last.date };
+  });
+  return { ok: true, results, truncated: truncated || undefined };
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method !== "POST") return reply(fail("bad_request"), 405);
+  let body: Row;
+  try {
+    body = await req.json();
+  } catch {
+    return reply(fail("bad_request"));
+  }
+  try {
+    return reply(await handle(body ?? {}, req.headers.get("Authorization") ?? ""));
+  } catch (e) {
+    console.error("email-status", e);
+    return reply(fail("server_error"));
+  }
+});
