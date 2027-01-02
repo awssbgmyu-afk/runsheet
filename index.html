@@ -556,11 +556,19 @@ async function bulkSend(ask){
   S.modal={type:'sendreport',ids:ids,total:todo.length,got:got,stop:stop,fallback:fallback,fresh:true};
   render();toast('Sent '+got+' of '+todo.length+'.');
 }
+/* Brevo lets its email log be read only a few times a minute, so after "too many requests"
+   the app waits as long as Brevo asks before trying again. */
+var deliveryWaitUntil=0,checkingDelivery=false;
 async function checkDelivery(){
+  var left=Math.ceil((deliveryWaitUntil-Date.now())/1000);
+  if(left>0){toast('Brevo allows only a few delivery checks a minute. Try again in '+plural(left,'second')+'.');return}
+  if(checkingDelivery)return;
+  checkingDelivery=true;
   toast('Asking Brevo who received the emails...');
-  var r=await sb.functions.invoke('email-status',{body:{event_id:S.ev.id}});
+  var r;try{r=await sb.functions.invoke('email-status',{body:{event_id:S.ev.id}})}finally{checkingDelivery=false}
   if(r.error){toast(fnMissing(r.error)?'Check delivery is not set up yet. Deploy the email-status function (see the README in GitHub).':'Could not reach the email service. Please try again.');return}
   var d=r.data||{};
+  if(!d.ok&&d.error==='rate_limited'){var w=Math.max(5,Math.min(120,+d.retry_in||60));deliveryWaitUntil=Date.now()+w*1000;toast('Brevo allows only a few delivery checks a minute. Try again in '+plural(w,'second')+'.');return}
   if(!d.ok&&((d.error==='brevo_key_rejected'&&d.reason)||d.detail)){S.modal={type:'brevohelp',d:d,fresh:true};render();return}
   if(!d.ok){toast(d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':d.error==='email_not_configured'?'Email is not set up yet. Add your email key in Supabase first.':d.error==='not_allowed'?'You are not allowed to check emails for this event.':'Could not check delivery ('+(d.error||'unknown error')+').');return}
   var by={};
