@@ -26,7 +26,7 @@ const env = (k: string) => Deno.env.get(k) ?? "";
 const SUPABASE_URL = env("SUPABASE_URL");
 const ANON_KEY = env("SUPABASE_ANON_KEY");
 const SERVICE_KEY = env("SUPABASE_SERVICE_ROLE_KEY");
-const BREVO_KEY = env("BREVO_API_KEY") || env("BREVO_KEY") || env("SENDINBLUE_API_KEY");
+const BREVO_KEY = (env("BREVO_API_KEY") || env("BREVO_KEY") || env("SENDINBLUE_API_KEY")).trim();
 const PER_CALL = 100; // emails per request; the app asks to press the button again for more
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Za-z0-9_-]{8,128}$/;

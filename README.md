@@ -158,6 +158,14 @@ in, which is why the text and picture are pasted. LinkedIn also only makes a rea
 4. If nothing arrives, check **Supabase**, then **Edge Functions**, then **Logs** for
    `send-pass`, `send-reminders`, `send-ticket` and `send-certificates`, and the transactional
    email logs in Brevo. **Check delivery** on the Participants tab shows the same per person.
+5. If Brevo refuses the key, **Check delivery** opens a dialog with Brevo's own message and the
+   fix. The most common cause is Brevo's IP blocking: Supabase sends from changing addresses, so
+   in Brevo open **Security**, then **Authorised IPs**
+   ([app.brevo.com/security/authorised_ips](https://app.brevo.com/security/authorised_ips)) and,
+   under **Blocking unauthorized IP addresses**, set **API keys** to **Deactivated**. Other
+   causes it recognises: a key limited so it cannot read email logs (set **Transactional email**
+   to **All** on the key), an SMTP key (`xsmtpsib-`) instead of an API key (`xkeysib-`), or a key
+   that was deleted.
    The sender address must be verified in Brevo.
 
 ## Checking Supabase security

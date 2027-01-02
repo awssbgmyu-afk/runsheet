@@ -16,7 +16,14 @@
 const env = (k: string) => Deno.env.get(k) ?? "";
 const SUPABASE_URL = env("SUPABASE_URL");
 const ANON_KEY = env("SUPABASE_ANON_KEY");
-const BREVO_KEY = env("BREVO_API_KEY") || env("BREVO_KEY") || env("SENDINBLUE_API_KEY");
+const KEY_SECRET = ["BREVO_API_KEY", "BREVO_KEY", "SENDINBLUE_API_KEY"].find((k) => env(k)) ?? "";
+const BREVO_KEY = KEY_SECRET ? env(KEY_SECRET).trim() : "";
+// What the organizer needs to find the key in Brevo, never the key itself.
+const KEY_INFO = {
+  secret: KEY_SECRET,
+  kind: /^xkeysib-/.test(BREVO_KEY) ? "api" : /^xsmtpsib-/.test(BREVO_KEY) ? "smtp" : "unknown",
+  ends: BREVO_KEY.slice(-4),
+};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const CORS = {
@@ -27,12 +34,29 @@ const CORS = {
 
 type Row = Record<string, any>;
 type Status = { id: string; email: string; status: "delivered" | "bounced" | "waiting"; reason: string; at: string | null };
-type Result = { ok: boolean; results: Status[]; truncated?: boolean; error?: string };
+type Refusal = { error: string; reason: string; detail: string; status: number };
+type Result = { ok: boolean; results: Status[]; truncated?: boolean; error?: string; reason?: string; detail?: string; key?: typeof KEY_INFO };
 
 function reply(body: Result, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 }
 const fail = (error: string): Result => ({ ok: false, results: [], error });
+
+// Why Brevo refused a request, from its answer, so the app can say what to change in Brevo.
+async function refusal(r: Response): Promise<Refusal> {
+  let detail = "";
+  try {
+    const j = await r.json();
+    detail = [j.code, j.message].filter(Boolean).join(": ");
+  } catch { /* no body */ }
+  const reason = KEY_INFO.kind === "smtp" ? "smtp_key"
+    : /\bip\b|ip address|unrecogni[sz]ed|authori[sz]ed_?ips/i.test(detail) ? "ip_blocked"
+    : r.status === 403 || /permission|forbidden|scope|not allowed/i.test(detail) ? "no_permission"
+    : /key not found|invalid|not valid/i.test(detail) ? "invalid_key"
+    : /not verified|not activated|suspended|blocked account/i.test(detail) ? "account"
+    : "unknown";
+  return { error: "brevo_key_rejected", reason, detail: detail.slice(0, 300) || `HTTP ${r.status}`, status: r.status };
+}
 
 // Database access through the Supabase REST API, with the organizer's own login, so row level
 // security decides what they may read. This function never writes to the database.
@@ -92,13 +116,13 @@ const day = (d: Date) => d.toISOString().slice(0, 10);
 type Ev = { type: string; date: string; reason: string };
 
 // All events of one type in the date range for the wanted addresses.
-async function events(type: string, start: string, end: string, want: Set<string>, into: Map<string, Ev[]>): Promise<boolean | string> {
+async function events(type: string, start: string, end: string, want: Set<string>, into: Map<string, Ev[]>): Promise<boolean | Refusal> {
   // Brevo may return fewer rows than asked for, so move on by what actually came back.
   let offset = 0;
   for (let page = 0; page < MAX_PAGES; page++) {
     const q = new URLSearchParams({ event: type, startDate: start, endDate: end, limit: String(PAGE), offset: String(offset), sort: "desc" });
     const r = await fetch(`https://api.brevo.com/v3/smtp/statistics/events?${q}`, { headers: { "api-key": BREVO_KEY, accept: "application/json" } });
-    if (r.status === 401 || r.status === 403) return "brevo_key_rejected";
+    if (r.status === 401 || r.status === 403) return await refusal(r);
     if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
     const list: Row[] = (await r.json()).events ?? [];
     for (const e of list) {
@@ -114,7 +138,7 @@ async function events(type: string, start: string, end: string, want: Set<string
 }
 
 export async function handle(body: Row, auth: string): Promise<Result> {
-  if (!BREVO_KEY) return fail("email_not_configured");
+  if (!BREVO_KEY) return { ...fail("email_not_configured"), key: KEY_INFO };
   if (!isUser(auth)) return fail("not_allowed");
   if (typeof body.event_id !== "string" || !UUID.test(body.event_id)) return fail("bad_request");
   const ev = (await db(`events?id=eq.${body.event_id}&select=id`, auth))[0];
@@ -132,7 +156,10 @@ export async function handle(body: Row, auth: string): Promise<Result> {
   let truncated = false;
   for (const type of Object.keys(FINAL)) {
     const r = await events(type, day(start), day(now), want, found);
-    if (typeof r === "string") return fail(r);
+    if (typeof r === "object") {
+      console.error("email-status: Brevo refused", r.status, r.detail);
+      return { ...fail(r.error), reason: r.reason, detail: r.detail, key: KEY_INFO };
+    }
     truncated ||= r;
   }
 

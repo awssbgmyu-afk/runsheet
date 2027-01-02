@@ -561,6 +561,7 @@ async function checkDelivery(){
   var r=await sb.functions.invoke('email-status',{body:{event_id:S.ev.id}});
   if(r.error){toast(fnMissing(r.error)?'Check delivery is not set up yet. Deploy the email-status function (see the README in GitHub).':'Could not reach the email service. Please try again.');return}
   var d=r.data||{};
+  if(!d.ok&&d.error==='brevo_key_rejected'&&d.reason){S.modal={type:'brevohelp',d:d,fresh:true};render();return}
   if(!d.ok){toast(d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':d.error==='email_not_configured'?'Email is not set up yet. Add your email key in Supabase first.':d.error==='not_allowed'?'You are not allowed to check emails for this event.':'Could not check delivery ('+(d.error||'unknown error')+').');return}
   var by={};
   (d.results||[]).forEach(function(x){var p=findPerson(x.id);if(p)by[x.id]={status:x.status,reason:x.reason,at:x.at,email:lc(x.email),sent:p.pass_email_sent_at}});
@@ -1321,6 +1322,34 @@ function modal(){
       (m.fallback?'<p class="note">These emails have a link to the ticket but no QR code. Set up send-ticket (see the README) to include it.</p>':'')+
       '<p class="hint" style="margin-top:10px">Sent means Brevo accepted the email. A few minutes from now, click <b>Check delivery</b> to see who actually received it.</p>'+
       '<div class="srow"><button class="btn primary" data-a="close">Done</button><button class="btn" data-a="checkdelivery">Check delivery now</button></div>';
+  }
+  else if(m.type==='brevohelp'){
+    var bd=m.d,k=bd.key||{},sec=esc(k.secret||'BREVO_API_KEY'),ends=k.ends?' ending in <b>'+esc(k.ends)+'</b>':'';
+    var steps={
+      ip_blocked:['<b>Brevo blocked the request because it came from an internet address it does not know.</b> Supabase sends from addresses that change, so Brevo has to accept requests from any address.',
+        'In Brevo, click your name at the top right, then <b>Security</b>, then <b>Authorised IPs</b> (or open <a class="link" href="https://app.brevo.com/security/authorised_ips" target="_blank" rel="noopener">app.brevo.com/security/authorised_ips</a>).',
+        'Under <b>Blocking unauthorized IP addresses</b>, set <b>API keys</b> to <b>Deactivated</b>, and confirm.',
+        'Come back here and click <b>Check delivery</b> again. Ticket and certificate emails can fail for the same reason, so this fixes those too.'],
+      no_permission:['<b>The Brevo API key is not allowed to read email logs.</b> Brevo keys can be limited to certain parts of Brevo.',
+        'In Brevo, open <b>SMTP &amp; API</b>, then <b>API keys</b>, and find the key'+ends+'.',
+        'Edit it and set <b>Transactional email</b> to <b>All</b> (this allows sending and reading the delivery logs). Save.',
+        'Come back here and click <b>Check delivery</b> again. You do not need to change anything in Supabase.'],
+      smtp_key:['<b>The secret '+sec+' holds an SMTP key</b> (it starts with xsmtpsib-). Check delivery, tickets and certificates need an <b>API key</b>, which starts with xkeysib-.',
+        'In Brevo, open <b>SMTP &amp; API</b>, then <b>API keys</b>, and click <b>Generate a new API key</b>. Copy it.',
+        'In Supabase, open <b>Edge Functions</b>, then <b>Secrets</b>, and set <b>'+sec+'</b> to the new key. Save.',
+        'Come back here and click <b>Check delivery</b> again.'],
+      invalid_key:['<b>Brevo does not recognise the key in '+sec+'</b>'+ends+'. It may have been deleted in Brevo or copied with a mistake.',
+        'In Brevo, open <b>SMTP &amp; API</b>, then <b>API keys</b>, and click <b>Generate a new API key</b>. Copy it.',
+        'In Supabase, open <b>Edge Functions</b>, then <b>Secrets</b>, and set <b>'+sec+'</b> to the new key. Save.',
+        'Come back here and click <b>Check delivery</b> again.'],
+      account:['<b>Brevo says your account is not ready to use the API.</b> This usually means Brevo is still reviewing or verifying the account.',
+        'Sign in to Brevo and follow any message at the top of the page, or contact Brevo support with the message below.',
+        'Then click <b>Check delivery</b> again.']
+    }[bd.reason]||['<b>Brevo refused the request.</b> Its message is below.','Send this message to whoever set up your Brevo account, or to Kiro, to find the cause.'];
+    var info='Brevo said: '+bd.detail+'\nSecret used: '+(k.secret||'none')+'\nKey type: '+(k.kind==='api'?'API key (xkeysib-)':k.kind==='smtp'?'SMTP key (xsmtpsib-)':'not recognised')+(k.ends?'\nKey ends in: '+k.ends:'');
+    b='<h2>Check delivery needs a change in Brevo</h2><p style="margin:6px 0 10px">'+steps[0]+'</p><ol style="margin:0 0 12px;padding-left:20px;line-height:1.6">'+steps.slice(1).map(function(x){return '<li>'+x+'</li>'}).join('')+'</ol>'+
+      '<p class="hint" style="margin:0 0 4px">Details</p><textarea id="txt" readonly rows="4" aria-label="Details from Brevo">'+esc(info)+'</textarea>'+
+      '<div class="srow"><button class="btn primary" data-a="close">OK</button><button class="btn" data-a="copytxt">Copy details</button></div>';
   }
   else if(m.type==='text')b='<h2>'+esc(m.title)+'</h2><textarea id="txt" readonly aria-label="'+esc(m.title)+'">'+esc(m.text)+'</textarea><div class="srow"><button class="btn primary" data-a="copytxt">Copy</button><button class="btn" data-a="close">Close</button></div>';
   else if(m.type==='assign'){
