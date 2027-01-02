@@ -511,7 +511,7 @@ function mailPanel(){
     '<div class="'+(S.delivery&&ok===total?'good':'')+'"><b>'+(S.delivery?ok:'&ndash;')+'</b><span>'+(S.delivery?'delivered ('+pct(ok,total)+')':'delivered. Click Check delivery to see')+'</span></div>'+
     '<div class="'+(bad.length?'bad':'good')+'"><b>'+bad.length+'</b><span>did not get it'+(bad.length?', see below':'')+'</span></div>'+
     (wait?'<div><b>'+wait+'</b><span>on the way</span></div>':'')+'</div>';
-  var note=S.delivery?'<p class="small" style="margin:0 0 10px">Checked with Brevo at '+fmtTime(S.delivery.at)+'.'+(S.delivery.truncated?' Your Brevo account has a lot of email activity, so some very old emails may not be counted.':'')+'</p>':'';
+  var note=S.delivery?'<p class="small" style="margin:0 0 10px">Checked with Brevo at '+fmtTime(S.delivery.at)+'.'+(S.delivery.truncated?' Your Brevo account has a lot of email activity, so some very old emails may not be counted.':'')+(S.delivery.skipped.length?' Brevo did not answer for some kinds of results ('+esc(S.delivery.skipped.map(function(x){return x.split(':')[0]}).join(', '))+'), so those may show as on the way.':'')+'</p>':'';
   var btns='<div class="row">'+
     (todo?'<button class="btn primary" data-a="bulksend"'+(S.sending?' disabled':'')+'>'+(S.sending?'Sending...':'Email '+plural(todo,'person','people')+' not emailed yet')+'</button>':'')+
     (sent?'<button class="btn" data-a="checkdelivery">Check delivery</button>':'')+'</div>';
@@ -561,11 +561,11 @@ async function checkDelivery(){
   var r=await sb.functions.invoke('email-status',{body:{event_id:S.ev.id}});
   if(r.error){toast(fnMissing(r.error)?'Check delivery is not set up yet. Deploy the email-status function (see the README in GitHub).':'Could not reach the email service. Please try again.');return}
   var d=r.data||{};
-  if(!d.ok&&d.error==='brevo_key_rejected'&&d.reason){S.modal={type:'brevohelp',d:d,fresh:true};render();return}
+  if(!d.ok&&((d.error==='brevo_key_rejected'&&d.reason)||d.detail)){S.modal={type:'brevohelp',d:d,fresh:true};render();return}
   if(!d.ok){toast(d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':d.error==='email_not_configured'?'Email is not set up yet. Add your email key in Supabase first.':d.error==='not_allowed'?'You are not allowed to check emails for this event.':'Could not check delivery ('+(d.error||'unknown error')+').');return}
   var by={};
   (d.results||[]).forEach(function(x){var p=findPerson(x.id);if(p)by[x.id]={status:x.status,reason:x.reason,at:x.at,email:lc(x.email),sent:p.pass_email_sent_at}});
-  S.delivery={at:new Date().toISOString(),byId:by,truncated:!!d.truncated};
+  S.delivery={at:new Date().toISOString(),byId:by,truncated:!!d.truncated,skipped:d.skipped||[]};
   if(S.modal&&S.modal.type==='sendreport')S.modal=null;
   render();
   var st=S.people.map(mailState),ok=st.filter(function(m){return m.k==='ok'}).length,bad=st.filter(function(m){return m.k==='bad'||m.k==='check'}).length,wait=st.filter(function(m){return m.k==='wait'}).length;
@@ -1325,7 +1325,10 @@ function modal(){
   }
   else if(m.type==='brevohelp'){
     var bd=m.d,k=bd.key||{},sec=esc(k.secret||'BREVO_API_KEY'),ends=k.ends?' ending in <b>'+esc(k.ends)+'</b>':'';
-    var steps={
+    var failed=bd.error!=='brevo_key_rejected';
+    var steps=failed?['<b>Brevo or the database sent back an error, so the check stopped.</b> Nothing was changed.',
+        'Wait a minute, then click <b>Check delivery</b> again.',
+        'If the same error comes back, click <b>Copy details</b> and send the text to Kiro.']:{
       ip_blocked:['<b>Brevo blocked the request because it came from an internet address it does not know.</b> Supabase sends from addresses that change, so Brevo has to accept requests from any address.',
         'In Brevo, click your name at the top right, then <b>Security</b>, then <b>Authorised IPs</b> (or open <a class="link" href="https://app.brevo.com/security/authorised_ips" target="_blank" rel="noopener">app.brevo.com/security/authorised_ips</a>).',
         'Under <b>Blocking unauthorized IP addresses</b>, set <b>API keys</b> to <b>Deactivated</b>, and confirm.',
@@ -1346,8 +1349,8 @@ function modal(){
         'Sign in to Brevo and follow any message at the top of the page, or contact Brevo support with the message below.',
         'Then click <b>Check delivery</b> again.']
     }[bd.reason]||['<b>Brevo refused the request.</b> Its message is below.','Send this message to whoever set up your Brevo account, or to Kiro, to find the cause.'];
-    var info='Brevo said: '+bd.detail+'\nSecret used: '+(k.secret||'none')+'\nKey type: '+(k.kind==='api'?'API key (xkeysib-)':k.kind==='smtp'?'SMTP key (xsmtpsib-)':'not recognised')+(k.ends?'\nKey ends in: '+k.ends:'');
-    b='<h2>Check delivery needs a change in Brevo</h2><p style="margin:6px 0 10px">'+steps[0]+'</p><ol style="margin:0 0 12px;padding-left:20px;line-height:1.6">'+steps.slice(1).map(function(x){return '<li>'+x+'</li>'}).join('')+'</ol>'+
+    var info=(failed?'Error: '+(bd.error||'')+'\nDetails: ':'Brevo said: ')+(bd.detail||'none')+'\nSecret used: '+(k.secret||'none')+'\nKey type: '+(k.kind==='api'?'API key (xkeysib-)':k.kind==='smtp'?'SMTP key (xsmtpsib-)':'not recognised')+(k.ends?'\nKey ends in: '+k.ends:'');
+    b='<h2>'+(failed?'Check delivery could not finish':'Check delivery needs a change in Brevo')+'</h2><p style="margin:6px 0 10px">'+steps[0]+'</p><ol style="margin:0 0 12px;padding-left:20px;line-height:1.6">'+steps.slice(1).map(function(x){return '<li>'+x+'</li>'}).join('')+'</ol>'+
       '<p class="hint" style="margin:0 0 4px">Details</p><textarea id="txt" readonly rows="4" aria-label="Details from Brevo">'+esc(info)+'</textarea>'+
       '<div class="srow"><button class="btn primary" data-a="close">OK</button><button class="btn" data-a="copytxt">Copy details</button></div>';
   }
