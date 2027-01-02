@@ -8,6 +8,8 @@ Runsheet is a one-page web app for running events:
   greeting with their own QR ticket, scanned at check-in.
 - **Lunch (both):** the same QR is scanned again at lunch. Only people who checked in get lunch,
   and only once. A second scan shows "Lunch already taken".
+- **Certificates (both):** after the event, everyone is emailed their certificate with a download
+  button and a **Share on LinkedIn** button that hands LinkedIn the certificate and a ready post.
 
 The whole app is `index.html`. There is no build step.
 
@@ -19,6 +21,8 @@ The whole app is `index.html`. There is no build step.
 | Supabase | Database, organizer logins, file storage for certificate designs | Supabase project `pketegrmjmzbfokrgdgi` |
 | Supabase Edge Functions `send-pass` and `send-reminders` | Send pass links and reminder emails | Supabase project, not in this repository |
 | Supabase Edge Function `send-ticket` | Sends workshop tickets with the QR code | [`supabase/functions/send-ticket/index.ts`](supabase/functions/send-ticket/index.ts) |
+| Supabase Edge Function `send-certificates` | Sends certificate emails after the event | [`supabase/functions/send-certificates/index.ts`](supabase/functions/send-certificates/index.ts) |
+| Database update for certificate emails | Adds certificate ids, the public certificate page and the `certificates` storage bucket | [`supabase/migrations/20270103_certificate_emails.sql`](supabase/migrations/20270103_certificate_emails.sql) |
 | Database update for workshops and lunch | Adds the event type and the lunch time | [`supabase/migrations/20270102_workshops_and_lunch.sql`](supabase/migrations/20270102_workshops_and_lunch.sql) |
 | Brevo | Delivers the emails for these functions | Brevo account, key stored as a Supabase secret |
 
@@ -82,6 +86,42 @@ the ticket page without the QR code in the email, and says so.
    Green means give lunch, yellow means lunch was already taken, red means the person did not
    check in.
 
+## Setting up certificate emails (one time)
+
+Do the workshop steps above first. Then:
+
+1. **Database update.** In Supabase, open **SQL Editor**, click **New query**, paste the whole of
+   [`supabase/migrations/20270103_certificate_emails.sql`](supabase/migrations/20270103_certificate_emails.sql)
+   and click **Run**.
+2. **Certificate email function.** In Supabase, open **Edge Functions**, then
+   **Deploy a new function**, then **Via Editor**. Name it exactly `send-certificates`, replace
+   the sample code with the whole of
+   [`supabase/functions/send-certificates/index.ts`](supabase/functions/send-certificates/index.ts)
+   and click **Deploy function**. It uses the same Brevo secrets as `send-ticket`.
+
+## Sending certificates after the event
+
+1. Open the event, go to **Setup**, then **After the event**, then **Certificates**. Design the
+   certificate and tick **Let participants download certificates**. Tick
+   **Only for people who checked in** if people who did not come should not get one.
+2. Under **Email certificates**, check the **LinkedIn post**. It mentions AWS by default. You can
+   use `{name}`, `{event}` and `{link}` (a page that shows that person's certificate).
+3. Click **Email certificates**. Your browser draws each certificate and stores it, then the
+   emails go out. Keep the page open until it says how many were sent.
+
+Each email has the certificate, a **Download certificate** button, the certificate attached,
+and a **Share on LinkedIn** button. That button opens a page with the post already written,
+which the person can edit:
+
+- **On a phone**, one tap opens the share menu. Choosing LinkedIn adds the certificate as a
+  picture, and the post text is copied so it can be pasted if LinkedIn does not fill it in.
+- **On a computer**, **Copy post and open LinkedIn** opens a new LinkedIn post to paste the text
+  into, and **Copy certificate** copies the picture to paste under it.
+
+LinkedIn does not let other websites open its post box with a picture or text already filled
+in, which is why the text and picture are pasted. LinkedIn also only makes a real tag of
+`@AWS` when the person picks it from LinkedIn's list, so the page tells them how.
+
 ## Checking that email works
 
 1. Sign in, open an event, go to **Setup**, then **Reminder email**, add a venue and click
@@ -89,12 +129,15 @@ the ticket page without the QR code in the email, and says so.
 2. Register a test team through the event's registration link using your own email. The pass
    email should arrive within a minute.
 3. For a workshop, add yourself as a participant and click **Email ticket** on your row.
+   For certificates, check yourself in, then use **Email certificates** in **Setup**.
 4. If nothing arrives, check **Supabase**, then **Edge Functions**, then **Logs** for
-   `send-pass`, `send-reminders` and `send-ticket`, and the transactional email logs in Brevo.
+   `send-pass`, `send-reminders`, `send-ticket` and `send-certificates`, and the transactional
+   email logs in Brevo.
    The sender address must be verified in Brevo.
 
 ## Checking Supabase security
 
 Open the live site, press F12, open the **Console** tab and paste the contents of
-[`tools/live-check.js`](tools/live-check.js). It only reads data and uses made-up IDs, so it
-cannot change anything or send email. Every row in the table it prints should say PASS.
+[`tools/live-check.js`](tools/live-check.js). It uses made-up IDs and sends no email. Its only
+write is an anonymous certificate upload, which must be refused. Every row in the table it
+prints should say PASS.

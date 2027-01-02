@@ -226,7 +226,7 @@ function nameIssue(n){return String(n||'').trim().length<2?'Name is missing':''}
 var S={ready:false,user:null,uid:null,r:{name:'home',arg:''},authMode:'in',authMsg:'',
   events:[],loading:false,ev:null,teams:[],people:[],judges:[],scores:[],tab:'people',open:{},q:'',cq:'',fcount:5,
   chan:null,modal:null,critDraft:null,assign:[],cview:'missing',justRegistered:'',mail:'',remDraft:null,certDraft:null,res:undefined,
-  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null,lq:'',lview:'todo',scanMode:'checkin',hasKind:true,pubWS:false,passWS:false};
+  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null,lq:'',lview:'todo',scanMode:'checkin',hasKind:true,pubWS:false,passWS:false,cert:undefined,share:null};
 var app=$('app'),ov=$('ov');
 
 /* ---------- routing ---------- */
@@ -242,6 +242,7 @@ async function boot(){
     if(n==='pass'||n==='ticket')return await bootPass(S.r.arg);
     if(n==='judge')return await bootJudge(S.r.arg);
     if(n==='results')return await bootResults(S.r.arg);
+    if(n==='share'||n==='certificate')return await bootCert(S.r.arg);
     if(!S.user){render();return}
     if(n==='event')return await bootEvent(S.r.arg);
     return await bootHome();
@@ -292,13 +293,18 @@ function syncSiteUrl(){
 /* ---------- participants ----------
    lunch_at and events.kind come from supabase/migrations/20270102_workshops_and_lunch.sql.
    Until that has been run, the app keeps working and only hides workshops and lunch. */
-var PCOLS='id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at',HAS_LUNCH=true;
-function pcols(){return PCOLS+(HAS_LUNCH?',lunch_at':'')}
-function missingCol(r,c){return !!(r&&r.error&&(r.error.code==='42703'||new RegExp(c).test(r.error.message||'')))}
+var PCOLS='id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at',HAS_LUNCH=true,HAS_CERTMAIL=true;
+function pcols(){return PCOLS+(HAS_LUNCH?',lunch_at':'')+(HAS_CERTMAIL?',cert_id,cert_sent_at':'')}
+/* True when a query failed because column c does not exist yet (its migration was not run). */
+function missingCol(r,c){var e=r&&r.error;return !!(e&&(e.code==='42703'||e.code==='PGRST204'||/does not exist|Could not find/i.test(e.message||''))&&new RegExp(c).test(e.message||''))}
 async function loadPeople(id){
   var q=function(){return sb.from('participants').select(pcols()).eq('event_id',id).order('created_at')};
   var r=await q();
-  if(HAS_LUNCH&&missingCol(r,'lunch_at')){HAS_LUNCH=false;r=await q()}
+  for(var i=0;i<2&&r.error;i++){
+    if(HAS_LUNCH&&missingCol(r,'lunch_at')){HAS_LUNCH=false;r=await q()}
+    else if(HAS_CERTMAIL&&missingCol(r,'cert_')){HAS_CERTMAIL=false;r=await q()}
+    else break;
+  }
   return r;
 }
 function isWS(ev){ev=ev||S.ev;return !!(ev&&ev.kind==='workshop')}
@@ -688,6 +694,86 @@ async function remSave(quiet){
   render();return true;
 }
 function certDraft(){return S.certDraft||(S.certDraft=JSON.parse(JSON.stringify(S.ev.certificate||{})))}
+var LI_DEFAULT='I am happy to share that I took part in {event}! \uD83C\uDF89\n\nThank you to the organizers and to Amazon Web Services (AWS) for a great day of learning and building.\n\nHere is my certificate: {link}\n\n#AWS #AmazonWebServices #Cloud #Learning';
+function liText(c){return c&&typeof c.linkedin_text==='string'?c.linkedin_text:LI_DEFAULT}
+function certImgUrl(id,v){return SUPABASE_URL+'/storage/v1/object/public/certificates/'+id+'.jpg'+(v?'?v='+encodeURIComponent(v):'')}
+function certVarsFor(p){var t=teamOf(p);return {name:p.name||'',team:isWS()?(t.university||''):(t.name||''),event:S.ev.name,date:S.ev.starts_on?fmtDate(S.ev.starts_on):''}}
+/* People who can get a certificate email: they have an email address and, if the organizer
+   chose "Only for people who checked in", they checked in. */
+function certEligible(){var c=S.ev.certificate||{};return S.people.filter(function(p){return p.email&&p.cert_id&&(!c.checked_in_only||p.checked_in_at)})}
+function certMailHtml(){
+  var c=S.ev.certificate||{},d=certDraft();
+  var h='<div style="border-top:1px solid var(--line);margin-top:20px;padding-top:16px"><b>Email certificates</b><p class="hint">After the event, email everyone their certificate. The email has a download button and a Share on LinkedIn button, which opens a page with the post below already written.</p>';
+  if(!HAS_CERTMAIL)return h+'<p class="note flag"><b>Certificate emails need a one-time database update.</b> Open Supabase, go to <b>SQL Editor</b>, and run <code>supabase/migrations/20270103_certificate_emails.sql</code> from the GitHub repository. Then reload this page.</p></div>';
+  h+='<div class="fld"><label for="c-li">LinkedIn post</label><textarea class="in" id="c-li" rows="8" data-edit="1" data-i="cert" data-f="linkedin_text">'+esc(liText(d))+'</textarea><div class="hint">You can use {name}, {event} and {link}. {link} is a page showing that person\'s certificate. Each person can still change the post before posting it. Saved with &ldquo;Save certificate settings&rdquo;.</div></div>';
+  var el=certEligible(),sent=el.filter(function(p){return p.cert_sent_at}).length,todo=el.length-sent,st;
+  if(!c.enabled)st='First tick &ldquo;Let participants download certificates&rdquo; above.';
+  else if(!el.length)st=c.checked_in_only?'Nobody with an email address has checked in yet.':'Nobody with an email address has registered yet.';
+  else st=sent+' of '+el.length+' '+(el.length===1?'person has':'people have')+' been emailed their certificate'+(c.checked_in_only?' (only people who checked in get one)':'')+'.';
+  return h+'<p class="small" style="margin:0 0 10px"><b>'+st+'</b></p><div class="row">'+
+    (c.enabled&&todo?'<button class="btn primary" data-a="certmail" id="certmail">Email certificates to '+plural(todo,'person','people')+'</button>':'')+
+    (c.enabled&&sent?'<button class="btn" data-a="certmailagain">Send again to everyone</button>':'')+'</div></div>';
+}
+async function saveCert(quiet){
+  var cd=certCfg(certDraft()),sg=(certDraft().signers||[]).slice(0,2).map(function(s){return {name:String(s.name||'').trim().slice(0,60),role:String(s.role||'').trim().slice(0,60)}});
+  var clean={enabled:!!cd.enabled,checked_in_only:!!cd.checked_in_only,title:String(cd.title||'').trim().slice(0,120),lead:String(cd.lead||'').trim().slice(0,120),body:String(cd.body||'').trim().slice(0,300),signers:sg,
+    xpos:clamp(+cd.xpos||50,5,95),ypos:clamp(+cd.ypos||46,10,90),name_size:clamp(+cd.name_size||170,60,320),name_font:FONTS[cd.name_font]?cd.name_font:'Great Vibes',
+    name_color:/^#[0-9a-f]{6}$/i.test(cd.name_color||'')?cd.name_color:'',show_text:!!cd.show_text,show_date:!!cd.show_date,date_x:clamp(+cd.date_x||50,5,95),date_y:clamp(+cd.date_y||93,5,95),
+    color:cd.color==='light'?'light':'dark',bg:certDraft().bg||''};
+  clean.linkedin_text=String(liText(certDraft())).slice(0,1500);
+  if(clean.show_text&&!clean.title){toast('Give the certificate a title');return false}
+  var cur=S.ev.certificate||{};
+  if(quiet&&JSON.stringify(cur)===JSON.stringify(clean))return true;
+  var ok=await patchEvent({certificate:clean},quiet?'':clean.enabled?'Saved. Participants can download certificates.':'Saved. Certificates are switched off.');
+  if(ok)S.certDraft=null;
+  return ok;
+}
+function certJpeg(p){
+  return new Promise(async function(res){
+    try{
+      var cv=document.createElement('canvas');
+      await drawCert(cv,S.ev.certificate,certVarsFor(p));
+      cv.toBlob(function(b){res(b)},'image/jpeg',0.9);
+    }catch(e){res(null)}
+  });
+}
+/* Draws each certificate in this browser, stores it, then asks send-certificates to email it.
+   People go in groups of 10 so progress shows and one failure does not stop the rest. */
+async function emailCerts(again){
+  if(!(await saveCert(true)))return;
+  var c=S.ev.certificate||{};
+  if(!c.enabled){toast('First tick "Let participants download certificates".');return}
+  if(!(await ensureSiteUrl()))return;
+  var list=certEligible().filter(function(p){return again||!p.cert_sent_at});
+  if(!list.length){toast('Nobody to send to.');return}
+  if(!window.confirm((again?'Send the certificate again to ':'Email certificates to ')+plural(list.length,'person','people')+'? Keep this page open until it finishes.'))return;
+  var sent=0,failed=0,err='',stop='';
+  for(var i=0;i<list.length&&!stop;i+=10){
+    var ids=[];
+    for(var j=i;j<Math.min(i+10,list.length);j++){
+      var p=list[j];
+      toast('Preparing certificate '+(j+1)+' of '+list.length+'...');
+      var blob=await certJpeg(p);
+      if(!blob){failed++;err=err||'could not draw the certificate';continue}
+      var up=await sb.storage.from('certificates').upload(p.cert_id+'.jpg',blob,{contentType:'image/jpeg',upsert:true,cacheControl:'60'});
+      if(up.error){failed++;err=err||errMsg(up.error);continue}
+      ids.push(p.id);
+    }
+    if(!ids.length)continue;
+    toast('Sending '+plural(sent+ids.length,'certificate')+' of '+list.length+'...');
+    var r=await sb.functions.invoke('send-certificates',{body:{event_id:S.ev.id,participant_ids:ids}});
+    var d=r.data||{};
+    if(r.error){stop=fnMissing(r.error)?'The send-certificates email function is not set up yet. See the README in GitHub.':'Could not reach the email service. Please try again.';break}
+    if(d.ok===false&&!d.sent&&!d.failed&&d.error){
+      stop=d.error==='email_not_configured'?'Email is not set up yet. Add your email key in Supabase first.':d.error==='site_not_set'?'Set your website address in Setup first, then try again.':d.error==='certificates_off'?'First tick "Let participants download certificates".':d.error==='sender_missing'?'Add and verify a sender email address in Brevo first, then try again.':d.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':d.error==='not_allowed'?'You are not allowed to send emails for this event.':'Could not send the certificates ('+d.error+'). Check the send-certificates logs in Supabase.';
+      break;
+    }
+    sent+=d.sent||0;failed+=d.failed||0;err=err||d.error||'';
+  }
+  var pr=await loadPeople(S.ev.id);if(pr.data)S.people=pr.data;
+  render();
+  toast((stop&&!sent)?stop:'Sent '+plural(sent,'certificate')+'.'+(failed?' '+failed+' failed: '+err+'.':'')+(stop?' '+stop:''));
+}
 function assignHtml(){
   if(!S.judges.length)return '<p class="empty" style="padding:6px 0">Add your judges in the Judging tab first.</p>';
   var total=S.teams.length;
@@ -724,7 +810,7 @@ function afterHtml(){
     textFields+
     '<p class="hint" style="margin:10px 0 6px"><b>Tip:</b> click the preview to place the name exactly where you want it.</p>'+
     '<canvas id="certlive" width="2000" height="1414" style="width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:#fff;cursor:crosshair;display:block" aria-label="Certificate preview. Click to place the name."></canvas>'+
-    '<div class="row" style="margin-top:14px"><button class="btn primary" data-a="savecert">Save certificate settings</button></div></div>';
+    '<div class="row" style="margin-top:14px"><button class="btn primary" data-a="savecert">Save certificate settings</button></div>'+certMailHtml()+'</div>';
 }
 function setupTab(){
   var e=S.ev, locked=S.scores.length>0, ws=isWS();
@@ -893,6 +979,85 @@ function ticketView(d){
     '<p class="hint" style="text-align:center;margin-top:18px">This ticket is for you only. Do not share this link.</p></main>',false);
 }
 
+/* ---------- public: certificate and LinkedIn share ----------
+   LinkedIn does not let a website open its post box with a picture or text already in it.
+   So on phones the share menu hands LinkedIn the certificate picture, and the post text is
+   copied to paste. On computers the person copies the text, then the picture, into LinkedIn. */
+async function bootCert(id){
+  S.cert=undefined;S.share=null;render();
+  var r=/^[0-9a-f-]{36}$/i.test(id)?await sb.rpc('get_certificate',{p_id:id}):{data:null};
+  S.cert=r.data||null;
+  if(S.cert){
+    var c=S.cert.certificate||{};
+    S.share={text:fillPost(liText(c),{name:S.cert.name,event:S.cert.event.name,link:base()+'#/certificate/'+id}),file:null,png:null,img:certImgUrl(id,S.cert.issued_at)};
+    if(S.r.name==='share')prepShareFiles(S.share);
+  }
+  render();
+}
+function fillPost(t,v){return String(t||'').replace(/\{name\}/g,v.name).replace(/\{event\}/g,v.event).replace(/\{link\}/g,v.link)}
+function certFileName(n){return 'certificate-'+(String(n||'participant').replace(/[^a-z0-9]+/gi,'-').replace(/^-|-$/g,'').toLowerCase()||'participant')+'.jpg'}
+/* Fetch the certificate once, as a file for the phone share menu and as a PNG for copying. */
+async function prepShareFiles(sh){
+  try{
+    var b=await (await fetch(sh.img)).blob();
+    sh.file=new File([b],certFileName(S.cert.name),{type:'image/jpeg'});
+    var im=await loadImg(URL.createObjectURL(b)),cv=document.createElement('canvas');
+    cv.width=im.naturalWidth;cv.height=im.naturalHeight;cv.getContext('2d').drawImage(im,0,0);
+    cv.toBlob(function(pb){sh.png=pb;if(S.r.name==='share')render()},'image/png');
+  }catch(e){}
+}
+function isPhone(){try{return !!(S.share&&S.share.file&&navigator.canShare&&navigator.canShare({files:[S.share.file]})&&matchMedia('(pointer:coarse)').matches)}catch(e){return false}}
+function shareText(){var t=$('sharetext');return t?t.value:(S.share?S.share.text:'')}
+function shareOpenLinkedIn(){
+  var t=shareText();
+  try{navigator.clipboard.writeText(t)}catch(e){}
+  window.open('https://www.linkedin.com/feed/?shareActive=true','_blank','noopener');
+  toast('Post copied. In LinkedIn, click in the post box and paste it.');
+}
+async function shareCopyImage(){
+  var sh=S.share;
+  if(!sh||!sh.png||typeof ClipboardItem==='undefined'){toast('Could not copy the picture. Use Download certificate, then the photo button in LinkedIn.');return}
+  try{await navigator.clipboard.write([new ClipboardItem({'image/png':sh.png})]);toast('Certificate copied. Click in the LinkedIn post and paste it.')}
+  catch(e){toast('Could not copy the picture. Use Download certificate, then the photo button in LinkedIn.')}
+}
+function shareFromPhone(){
+  var sh=S.share,t=shareText();
+  try{navigator.clipboard.writeText(t)}catch(e){}
+  navigator.share({files:[sh.file],text:t}).then(function(){toast('If the text is not in your post, tap the post and paste it.')}).catch(function(e){if(e&&e.name!=='AbortError')toast('Could not open the share menu. Use Download certificate instead.')});
+}
+function shareDownload(){
+  if(!S.cert)return;
+  var a=document.createElement('a');a.href=S.share.img+(S.share.img.indexOf('?')>-1?'&':'?')+'download='+encodeURIComponent(certFileName(S.cert.name));a.rel='noopener';
+  document.body.appendChild(a);a.click();setTimeout(function(){a.remove()},500);
+}
+function certMissing(){return shell('<main class="narrow"><h1>Certificate not found</h1><p class="sub">This link is not valid, or the certificate has not been issued yet. Use the link in your certificate email.</p></main>',false)}
+function shareView(){
+  var c=S.cert;
+  if(c===undefined)return shell(loadingView(),false);
+  if(!c)return certMissing();
+  var sh=S.share,phone=isPhone(),mac=/Mac|iPhone|iPad/.test(navigator.platform||''),paste=mac?'Cmd+V':'Ctrl+V';
+  var steps=phone?
+    '<div class="row" style="margin-top:14px"><button class="btn primary" data-a="sharephone">Share on LinkedIn</button><button class="btn" data-a="certdlshare">Download certificate</button></div>'+
+    '<p class="hint" style="margin-top:10px">Choose <b>LinkedIn</b> in the menu that opens. Your certificate is added as a picture. The post text is copied too: if it is not in the post, tap the text box and paste.</p>':
+    '<ol style="margin:14px 0 0;padding-left:20px;line-height:1.7">'+
+      '<li><button class="btn primary small" data-a="shareli">Copy post and open LinkedIn</button><br><span class="hint">LinkedIn opens with a new post. Click in it and press '+paste+'.</span></li>'+
+      '<li style="margin-top:10px"><button class="btn small" data-a="sharecopyimg"'+(sh&&sh.png?'':' disabled')+'>Copy certificate</button><br><span class="hint">Click at the end of your post and press '+paste+' again. The certificate appears as a picture. If it does not, <button class="link small" data-a="certdlshare">download it</button> and use the photo button in LinkedIn.</span></li>'+
+      '<li style="margin-top:10px"><span class="hint">Change anything you like, then click <b>Post</b>.</span></li></ol>';
+  return shell('<main class="narrow" style="max-width:640px"><p class="muted">'+esc(c.event.name)+'</p><h1>Share your certificate</h1><p class="sub">Congratulations, '+esc(first(c.name))+'! Here is your LinkedIn post, ready to go. You can change the text here or in LinkedIn.</p>'+
+    '<img src="'+esc(sh.img)+'" alt="Certificate for '+esc(c.name)+'" style="width:100%;height:auto;border:1px solid var(--line);border-radius:8px;margin:18px 0 14px;background:#fff">'+
+    '<label for="sharetext" style="font-weight:600">Your post</label><textarea class="in" id="sharetext" rows="9" style="margin-top:6px">'+esc(sh.text)+'</textarea>'+steps+
+    '<p class="note" style="margin-top:18px"><b>Tip:</b> to tag AWS, type @AWS in your LinkedIn post and pick Amazon Web Services (AWS) from the list. LinkedIn only makes a real tag when you pick it yourself.</p></main>',false);
+}
+function certPageView(){
+  var c=S.cert;
+  if(c===undefined)return shell(loadingView(),false);
+  if(!c)return certMissing();
+  var who=c.event.kind==='workshop'?(c.team.university||''):(c.team.name||'');
+  return shell('<main class="narrow" style="max-width:760px"><p class="muted">Certificate of participation</p><h1>'+esc(c.name)+'</h1><p class="sub">took part in <b>'+esc(c.event.name)+'</b>'+(c.event.starts_on?' on '+esc(fmtDate(c.event.starts_on)):'')+(who?', '+esc(c.event.kind==='workshop'?who:'team '+who):'')+'.</p>'+
+    '<img src="'+esc(S.share.img)+'" alt="Certificate for '+esc(c.name)+'" style="width:100%;height:auto;border:1px solid var(--line);border-radius:8px;margin:18px 0;background:#fff">'+
+    '<p class="hint">Issued by the organizers of '+esc(c.event.name)+(c.issued_at?' on '+esc(new Date(c.issued_at).toLocaleDateString(undefined,{day:'numeric',month:'long',year:'numeric'})):'')+'.</p></main>',false);
+}
+
 /* ---------- public: judge ---------- */
 var judgeTimer=null;
 async function bootJudge(token){
@@ -1059,6 +1224,8 @@ function render(){
   else if(n==='pass'||n==='ticket')h=passView();
   else if(n==='judge')h=judgeView();
   else if(n==='results')h=resultsView();
+  else if(n==='share')h=shareView();
+  else if(n==='certificate')h=certPageView();
   else if(!S.user)h=authView();
   else if(n==='event')h=eventView();
   else h=homeView();
@@ -1517,16 +1684,14 @@ async function act(a,el,ev){
       S.assign=[];toast('Every judge now scores every team');break;
     }
     case 'togglescores':await patchEvent({scores_visible:!S.ev.scores_visible},S.ev.scores_visible?'Scores hidden from teams':'Teams can now see their scores');return;
-    case 'savecert':{
-      var cd=certCfg(certDraft()),sg=(certDraft().signers||[]).slice(0,2).map(function(s){return {name:String(s.name||'').trim().slice(0,60),role:String(s.role||'').trim().slice(0,60)}});
-      var clean={enabled:!!cd.enabled,checked_in_only:!!cd.checked_in_only,title:String(cd.title||'').trim().slice(0,120),lead:String(cd.lead||'').trim().slice(0,120),body:String(cd.body||'').trim().slice(0,300),signers:sg,
-        xpos:clamp(+cd.xpos||50,5,95),ypos:clamp(+cd.ypos||46,10,90),name_size:clamp(+cd.name_size||170,60,320),name_font:FONTS[cd.name_font]?cd.name_font:'Great Vibes',
-        name_color:/^#[0-9a-f]{6}$/i.test(cd.name_color||'')?cd.name_color:'',show_text:!!cd.show_text,show_date:!!cd.show_date,date_x:clamp(+cd.date_x||50,5,95),date_y:clamp(+cd.date_y||93,5,95),
-        color:cd.color==='light'?'light':'dark',bg:certDraft().bg||''};
-      if(clean.show_text&&!clean.title){toast('Give the certificate a title');return}
-      if(await patchEvent({certificate:clean},clean.enabled?'Saved. Participants can download certificates.':'Saved. Certificates are switched off.'))S.certDraft=null;
-      return;
-    }
+    case 'savecert':await saveCert(false);return;
+    case 'certmail':await emailCerts(false);return;
+    case 'certmailagain':await emailCerts(true);return;
+    case 'sharecopytext':{var stx=($('sharetext')||{}).value||'';copy(stx,'Post copied. Paste it in LinkedIn.');return}
+    case 'shareli':shareOpenLinkedIn();return;
+    case 'sharecopyimg':await shareCopyImage();return;
+    case 'sharephone':shareFromPhone();return;
+    case 'certdlshare':shareDownload();return;
     case 'certpreview':{
       S.modal={type:'certpreview',fresh:false};render();
       var pv=$('certcv');
@@ -1583,6 +1748,7 @@ document.addEventListener('input',function(e){
     var cf=t.dataset.f;
     certDraft()[cf]=(t.type==='checkbox')?t.checked:(t.type==='range'?+t.value:t.value);
     if(cf==='enabled'||cf==='checked_in_only'){act('savecert',t,e);return}
+    if(cf==='linkedin_text')return;
     if(cf==='show_text'||cf==='show_date')render();else drawLiveSoon();
   }
   else if(i==='certs'){var sgs=certDraft().signers;while(sgs.length<2)sgs.push({name:'',role:''});sgs[+t.dataset.idx][t.dataset.f]=t.value;drawLiveSoon()}
