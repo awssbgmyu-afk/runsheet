@@ -21,6 +21,8 @@
     ['get_pass', { p_token: '00000000-0000-4000-8000-000000000000' }],
     ['judge_get', { p_token: '00000000-0000-4000-8000-000000000000' }],
     ['get_team_results', { p_token: '00000000-0000-4000-8000-000000000000' }],
+    ['event_kind_for_slug', { p_slug: 'does-not-exist-123' }],
+    ['event_kind_for_token', { p_token: '00000000-0000-4000-8000-000000000000' }],
   ]) {
     const r = await sb.rpc(fn, args);
     add(fn + ' with a fake link', !r.data, r.error ? 'error: ' + r.error.message : 'returned ' + JSON.stringify(r.data));
@@ -30,11 +32,16 @@
   for (const [fn, body] of [
     ['send-pass', { event_id: '00000000-0000-4000-8000-000000000000' }],
     ['send-reminders', { event_id: '00000000-0000-4000-8000-000000000000', mode: 'test' }],
+    ['send-ticket', { event_id: '00000000-0000-4000-8000-000000000000' }],
+    ['send-ticket', { token: '00000000-0000-4000-8000-000000000000' }],
   ]) {
     const r = await sb.functions.invoke(fn, { body });
     const d = r.data || {};
-    add(fn + ' while signed out', !d.sent, r.error ? 'rejected: ' + (r.error.context && r.error.context.status || r.error.message) : JSON.stringify(d));
+    add(fn + (body.token ? ' with a fake ticket link' : ' while signed out'), !d.sent, r.error ? 'rejected: ' + (r.error.context && r.error.context.status || r.error.message) : JSON.stringify(d));
   }
+  // 4. Workshops and lunch need supabase/migrations/20270102_workshops_and_lunch.sql.
+  const k = await sb.rpc('event_kind_for_slug', { p_slug: 'does-not-exist-123' });
+  add('workshop database update installed', !k.error, k.error ? 'not yet: run the migration in SQL Editor' : 'yes');
   console.table(rows);
   const fails = rows.filter(r => r.result === 'FAIL').length;
   console.log(fails ? fails + ' check(s) FAILED. Copy this table and send it to Kiro.' : 'All checks passed.');

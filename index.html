@@ -226,7 +226,7 @@ function nameIssue(n){return String(n||'').trim().length<2?'Name is missing':''}
 var S={ready:false,user:null,uid:null,r:{name:'home',arg:''},authMode:'in',authMsg:'',
   events:[],loading:false,ev:null,teams:[],people:[],judges:[],scores:[],tab:'people',open:{},q:'',cq:'',fcount:5,
   chan:null,modal:null,critDraft:null,assign:[],cview:'missing',justRegistered:'',mail:'',remDraft:null,certDraft:null,res:undefined,
-  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null};
+  pub:null,form:null,passData:null,passIdx:0,jd:null,sheet:null,lq:'',lview:'todo',scanMode:'checkin',hasKind:true,pubWS:false,passWS:false};
 var app=$('app'),ov=$('ov');
 
 /* ---------- routing ---------- */
@@ -238,8 +238,8 @@ async function boot(){
   S.r=route();S.modal=null;S.sheet=null;unsub();stopScan();
   var n=S.r.name;
   try{
-    if(n==='apply')return await bootApply(S.r.arg);
-    if(n==='pass')return await bootPass(S.r.arg);
+    if(n==='apply'||n==='register')return await bootApply(S.r.arg);
+    if(n==='pass'||n==='ticket')return await bootPass(S.r.arg);
     if(n==='judge')return await bootJudge(S.r.arg);
     if(n==='results')return await bootResults(S.r.arg);
     if(!S.user){render();return}
@@ -250,8 +250,8 @@ async function boot(){
 
 async function bootHome(){
   S.loading=true;render();
-  var r=await sb.from('events').select('id,name,slug,starts_on,created_at').order('created_at',{ascending:false});
-  S.events=r.data||[];S.loading=false;
+  var rr=await Promise.all([sb.from('events').select('*').order('created_at',{ascending:false}),sb.from('events').select('kind').limit(1)]),r=rr[0];
+  S.events=r.data||[];S.loading=false;S.hasKind=!rr[1].error;
   if(r.error)toast(errMsg(r.error));
   render();
 }
@@ -259,8 +259,8 @@ async function bootHome(){
 async function loadAll(id){
   var r=await Promise.all([
     sb.from('events').select('*').eq('id',id).maybeSingle(),
-    sb.from('teams').select('id,name,university,token,is_finalist,created_at').eq('event_id',id).order('created_at'),
-    sb.from('participants').select('id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at').eq('event_id',id).order('created_at'),
+    sb.from('teams').select(TCOLS).eq('event_id',id).order('created_at'),
+    loadPeople(id),
     sb.from('judges').select('id,name,token,created_at').eq('event_id',id).order('created_at'),
     sb.from('scores').select('judge_id,team_id,round,marks,recused').eq('event_id',id),
     sb.from('judge_teams').select('judge_id,team_id').eq('event_id',id)
@@ -289,6 +289,55 @@ function syncSiteUrl(){
   sb.from('events').update({site_url:base()}).eq('id',S.ev.id).then(function(r){if(!r.error&&S.ev)S.ev.site_url=base()});
 }
 
+/* ---------- participants ----------
+   lunch_at and events.kind come from supabase/migrations/20270102_workshops_and_lunch.sql.
+   Until that has been run, the app keeps working and only hides workshops and lunch. */
+var PCOLS='id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at',HAS_LUNCH=true;
+function pcols(){return PCOLS+(HAS_LUNCH?',lunch_at':'')}
+function missingCol(r,c){return !!(r&&r.error&&(r.error.code==='42703'||new RegExp(c).test(r.error.message||'')))}
+async function loadPeople(id){
+  var q=function(){return sb.from('participants').select(pcols()).eq('event_id',id).order('created_at')};
+  var r=await q();
+  if(HAS_LUNCH&&missingCol(r,'lunch_at')){HAS_LUNCH=false;r=await q()}
+  return r;
+}
+function isWS(ev){ev=ev||S.ev;return !!(ev&&ev.kind==='workshop')}
+function teamOf(p){return S.teams.filter(function(t){return t.id===p.team_id})[0]||{name:'',university:''}}
+/* In a workshop every participant gets their own one-person team: the team's token is the
+   ticket link and its university field holds the organisation. The team name is internal. */
+function orgOf(p){return teamOf(p).university||''}
+var TCOLS='id,name,university,token,is_finalist,created_at';
+/* The internal team name of a workshop participant. Kept unique within the event so it can
+   never clash with a unique team-name rule. */
+function wsTeamName(name){
+  var b=String(name||'Participant').trim().slice(0,70)||'Participant',used={},n=b,i=2;
+  S.teams.forEach(function(t){used[String(t.name).toLowerCase()]=1});
+  while(used[n.toLowerCase()]){n=b+' ('+i+')';i++}
+  return n;
+}
+async function addWsPerson(row){
+  var tr=await sb.from('teams').insert({event_id:S.ev.id,name:wsTeamName(row.name),university:String(row.org||'').slice(0,120)}).select(TCOLS).single();
+  if(tr.error)return {error:errMsg(tr.error)};
+  var pr=await sb.from('participants').insert({event_id:S.ev.id,team_id:tr.data.id,name:String(row.name||'').slice(0,120),email:String(row.email||'').slice(0,200),phone:String(row.phone||'').slice(0,40)}).select(pcols()).single();
+  if(pr.error){
+    await sb.from('teams').delete().eq('id',tr.data.id);
+    return {error:/duplicate|unique/i.test(pr.error.message||'')?'Someone with this email is already registered.':errMsg(pr.error),dup:/duplicate|unique/i.test(pr.error.message||'')};
+  }
+  S.teams.push(tr.data);S.people.push(pr.data);
+  return {p:pr.data};
+}
+/* Public pages only know an event is a workshop from the link (#/register, #/ticket) or from
+   the small lookup functions added by the workshop migration. */
+async function kindIsWS(fn,args){try{var r=await sb.rpc(fn,args);return !r.error&&r.data==='workshop'}catch(e){return false}}
+/* send-ticket emails a greeting with the QR code. Until it is deployed, fall back to send-pass,
+   which emails a link to the same ticket page. */
+function fnMissing(e){var st=e&&e.context&&e.context.status;return st===404||!!(e&&e.name==='FunctionsFetchError')}
+async function sendTickets(body){
+  var r=await sb.functions.invoke('send-ticket',{body:body});
+  if(r.error&&fnMissing(r.error)){var r2=await sb.functions.invoke('send-pass',{body:body});r2.fallback=true;return r2}
+  return r;
+}
+
 /* ---------- live updates ---------- */
 var tmr={};
 function later(key,fn){clearTimeout(tmr[key]);tmr[key]=setTimeout(fn,250)}
@@ -296,7 +345,7 @@ function subscribe(id){
   unsub();
   function on(table,fn){return {event:'*',schema:'public',table:table,filter:'event_id=eq.'+id}}
   S.chan=sb.channel('ev-'+id)
-    .on('postgres_changes',on('participants'),function(){later('p',async function(){var r=await sb.from('participants').select('id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at').eq('event_id',id).order('created_at');if(r.data){S.people=r.data;safeRender()}})})
+    .on('postgres_changes',on('participants'),function(){later('p',async function(){var r=await loadPeople(id);if(r.data){S.people=r.data;safeRender()}})})
     .on('postgres_changes',on('scores'),function(){later('s',async function(){var r=await sb.from('scores').select('judge_id,team_id,round,marks,recused').eq('event_id',id);if(r.data){S.scores=r.data;safeRender()}})})
     .on('postgres_changes',on('teams'),function(){later('t',async function(){var r=await sb.from('teams').select('id,name,university,token,is_finalist,created_at').eq('event_id',id).order('created_at');if(r.data){S.teams=r.data;safeRender()}})})
     .subscribe();
@@ -381,7 +430,7 @@ async function doAuth(){
 /* ---------- organizer: home ---------- */
 function homeView(){
   var rows=S.events.map(function(e){
-    return '<a class="itemhead" href="#/event/'+e.id+'" style="text-decoration:none;color:inherit"><span><span class="nm">'+esc(e.name)+'</span><br><span class="sm">'+(e.starts_on?fmtDate(e.starts_on):'No date yet')+'</span></span><span class="link">Open</span></a>';
+    return '<a class="itemhead" href="#/event/'+e.id+'" style="text-decoration:none;color:inherit"><span><span class="nm">'+esc(e.name)+'</span><br><span class="sm">'+(S.hasKind?(isWS(e)?'Workshop':'Hackathon')+'. ':'')+(e.starts_on?fmtDate(e.starts_on):'No date yet')+'</span></span><span class="link">Open</span></a>';
   });
   return shell('<main class="wrap pagepad"><div style="height:18px"></div><h1 class="title">Your events</h1>'+
     '<div class="row" style="margin:20px 0 22px"><button class="btn primary" data-a="newevent">New event</button><button class="btn" data-a="joinevent">Join with a code</button></div>'+
@@ -392,14 +441,47 @@ function homeView(){
 function eventView(){
   if(S.loading||!S.ev)return shell(loadingView(),true);
   var e=S.ev;
-  var tabs=[['people','Registrations'],['checkin','Check-in'],['judging','Judging'],['setup','Setup']];
-  var body=S.tab==='people'?peopleTab():S.tab==='checkin'?checkinTab():S.tab==='judging'?judgingTab():setupTab();
+  var ws=isWS();
+  var tabs=ws?[['people','Participants'],['checkin','Check-in'],['lunch','Lunch'],['setup','Setup']]:[['people','Registrations'],['checkin','Check-in'],['lunch','Lunch'],['judging','Judging'],['setup','Setup']];
+  if(!tabs.some(function(t){return t[0]===S.tab}))S.tab='people';
+  var body=S.tab==='people'?(ws?wsPeopleTab():peopleTab()):S.tab==='checkin'?checkinTab():S.tab==='lunch'?lunchTab():S.tab==='judging'?judgingTab():setupTab();
   return shell('<main class="wrap pagepad"><a class="link back" href="#/">All events</a><h1 class="title">'+esc(e.name)+'</h1>'+
-    '<p class="sub" style="margin-top:6px">'+(e.starts_on?fmtDate(e.starts_on)+'. ':'')+plural(S.people.length,'person','people')+' in '+plural(S.teams.length,'team')+'.</p>'+
+    '<p class="sub" style="margin-top:6px">'+(ws?'Workshop. ':'')+(e.starts_on?fmtDate(e.starts_on)+'. ':'')+(ws?plural(S.people.length,'participant'):plural(S.people.length,'person','people')+' in '+plural(S.teams.length,'team'))+'.</p>'+
     '<nav class="tabs" aria-label="Sections">'+tabs.map(function(t){return '<button data-a="tab" data-v="'+t[0]+'"'+(S.tab===t[0]?' aria-current="page"':'')+'>'+t[1]+'</button>'}).join('')+'</nav>'+body+'</main>',true);
 }
 
-function applyLink(){return base()+'#/apply/'+S.ev.slug}
+function applyLink(){return base()+(isWS()?'#/register/':'#/apply/')+S.ev.slug}
+function ticketLink(p){var t=teamOf(p);return t.token?base()+'#/ticket/'+t.token:''}
+function statusOf(p){
+  if(p.lunch_at)return '<span class="okt">Had lunch '+fmtTime(p.lunch_at)+'</span>';
+  if(p.checked_in_at)return '<span class="okt">Here since '+fmtTime(p.checked_in_at)+'</span>';
+  return '';
+}
+function wsPeopleTab(){
+  var e=S.ev, q=S.q.trim().toLowerCase(), dupes=emailDupes();
+  var list=S.people.filter(function(p){
+    return !q||((p.name||'')+' '+(p.email||'')+' '+p.pass_code+' '+orgOf(p)).toLowerCase().indexOf(q)>-1;
+  });
+  var unsent=S.people.filter(function(p){return p.email&&!p.pass_email_sent_at}).length;
+  var emailLine='<p class="small" style="margin-top:8px">'+(unsent?plural(unsent,'participant has','participants have')+' not been sent their ticket yet. <button class="link" data-a="emailtickets">Email tickets now</button>':(S.people.length?'Everyone with an email address has been sent their ticket.':''))+'</p>';
+  var rows=list.map(function(p){
+    var open=!!S.open[p.id],iss=[nameIssue(p.name),emailIssue(p.email),phoneIssue(p.phone)].filter(Boolean).length;
+    var head='<button class="itemhead" data-a="toggle" data-id="'+p.id+'" aria-expanded="'+open+'"><span><span class="nm">'+esc(p.name||'(no name)')+'</span><br><span class="sm">'+esc([orgOf(p),p.email,p.pass_code].filter(Boolean).join(', '))+'</span></span><span>'+(iss?'<span class="flagtxt">'+iss+' to fix</span>':statusOf(p)||'<span class="sm">'+(p.pass_email_sent_at?'Ticket sent':'Ticket not sent')+'</span>')+'</span></button>';
+    var body='';
+    if(open){
+      var f=function(k,type,issue){return '<div><input class="in'+(issue?' bad':'')+'" data-edit="1" data-c="pf" data-pid="'+p.id+'" data-f="'+k+'" type="'+type+'" value="'+esc(p[k])+'" aria-label="'+k+' of '+esc(p.name||'participant')+'"><div class="msg">'+esc(issue)+'</div></div>'};
+      var em=emailIssue(p.email)||((dupes[(p.email||'').trim().toLowerCase()]||0)>1?'Email is used twice':'');
+      body='<div class="people"><div class="person">'+f('name','text',nameIssue(p.name))+f('email','email',em)+f('phone','tel',phoneIssue(p.phone))+
+        '<div class="mact"><button class="link small" data-a="emailone" data-id="'+p.id+'">'+(p.pass_email_sent_at?'Email ticket again':'Email ticket')+'</button><button class="link small" data-a="copyticket" data-id="'+p.id+'">Copy ticket link</button><button class="link small" data-a="delteam" data-id="'+p.team_id+'">Remove</button>'+(p.pass_email_sent_at?'<span class="sm">Emailed '+fmtTime(p.pass_email_sent_at)+'</span>':'')+'</div></div></div>';
+    }
+    return '<div class="item">'+head+body+'</div>';
+  }).join('');
+  return '<div class="box"><b>Registration link</b><p class="hint">Optional. Share it if people should sign up themselves. Each person sees only the form and their own ticket.</p>'+
+    '<div class="linkrow"><input class="in" id="applylink" readonly value="'+esc(applyLink())+'" aria-label="Registration link"><button class="btn primary" data-a="copyapply">Copy link</button></div>'+
+    '<p class="small" style="margin-top:12px">'+(e.reg_open?'Registration is open. <button class="link" data-a="toggleReg">Close it</button>':'Registration is closed. <button class="link" data-a="toggleReg">Open it again</button>')+'</p>'+emailLine+'</div>'+
+    '<div class="row" style="margin-bottom:12px"><input class="in search" id="q" data-i="q" type="search" placeholder="Search name, email or ticket code" aria-label="Search participants" value="'+esc(S.q)+'"><span class="grow"></span><button class="btn small" data-a="import">Import from a sheet</button><button class="btn small" data-a="addws">Add a participant</button><button class="btn small" data-a="export">Download CSV</button></div>'+
+    (rows?'<div class="list">'+rows+'</div>':'<p class="empty">'+(S.people.length?'Nobody matches your search.':'No participants yet. Import them from a sheet, add them one by one, or share the registration link.')+'</p>');
+}
 function peopleTab(){
   var e=S.ev, q=S.q.trim().toLowerCase();
   var teams=S.teams.filter(function(t){
@@ -442,8 +524,9 @@ function exportHere(){
   var q=csvCell;
   var tmap={};S.teams.forEach(function(t){tmap[t.id]=t});
   var list=S.people.filter(function(p){return p.checked_in_at}).sort(function(a,b){return a.checked_in_at.localeCompare(b.checked_in_at)});
-  var out=['Name,Team,University,Email,Phone,Pass code,Checked in at'];
-  list.forEach(function(p){var t=tmap[p.team_id]||{};var when='';try{when=new Date(p.checked_in_at).toLocaleString()}catch(e){}out.push([p.name,t.name,t.university,p.email,p.phone,p.pass_code,when].map(q).join(','))});
+  var ws=isWS(),lt=function(p){try{return p.lunch_at?new Date(p.lunch_at).toLocaleString():''}catch(e){return ''}};
+  var out=[(ws?'Name,Organisation,Email,Phone,Ticket code,Checked in at':'Name,Team,University,Email,Phone,Pass code,Checked in at')+(HAS_LUNCH?',Lunch at':'')];
+  list.forEach(function(p){var t=tmap[p.team_id]||{};var when='';try{when=new Date(p.checked_in_at).toLocaleString()}catch(e){}out.push((ws?[p.name,t.university,p.email,p.phone,p.pass_code,when]:[p.name,t.name,t.university,p.email,p.phone,p.pass_code,when]).concat(HAS_LUNCH?[lt(p)]:[]).map(q).join(','))});
   return out.join('\n');
 }
 function checkinTab(){
@@ -452,17 +535,19 @@ function checkinTab(){
   var tmap={};S.teams.forEach(function(t){tmap[t.id]=t});
   var here=S.cview==='here';
   if(q){
-    var h=S.people.filter(function(p){return ((p.name||'')+' '+p.pass_code+' '+(tmap[p.team_id]?tmap[p.team_id].name:'')).toLowerCase().indexOf(q)>-1}).slice(0,8);
+    var h=S.people.filter(function(p){return ((p.name||'')+' '+p.pass_code+' '+whoLine(p)).toLowerCase().indexOf(q)>-1}).slice(0,8);
     body=h.length?h.map(function(p){
-      var t=tmap[p.team_id], isIn=!!p.checked_in_at;
-      return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc(t?t.name:'')+', '+esc(p.pass_code)+(isIn?', here since '+fmtTime(p.checked_in_at):'')+'</small></div><button class="btn small'+(isIn?'':' primary')+'" data-a="tgl" data-id="'+p.id+'">'+(isIn?'Undo':'Check in')+'</button></div>';
+      var isIn=!!p.checked_in_at;
+      return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc([whoLine(p),p.pass_code].filter(Boolean).join(', '))+(isIn?', here since '+fmtTime(p.checked_in_at):'')+'</small></div><button class="btn small'+(isIn?'':' primary')+'" data-a="tgl" data-id="'+p.id+'">'+(isIn?'Undo':'Check in')+'</button></div>';
     }).join(''):'<p class="empty">No match. Try another spelling.</p>';
   }else if(here){
     var list=S.people.filter(function(p){return p.checked_in_at}).sort(function(a,b){return b.checked_in_at.localeCompare(a.checked_in_at)});
     body=list.length?'<div class="list">'+list.map(function(p){
-      var t=tmap[p.team_id];
-      return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc(t?t.name:'')+', '+esc(p.pass_code)+'</small></div><span class="sm">'+fmtTime(p.checked_in_at)+'</span></div>';
+      return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc([whoLine(p),p.pass_code].filter(Boolean).join(', '))+'</small></div><span class="sm">'+fmtTime(p.checked_in_at)+'</span></div>';
     }).join('')+'</div>':'<p class="empty">Nobody has checked in yet.</p>';
+  }else if(isWS()){
+    var miss=S.people.filter(function(p){return !p.checked_in_at});
+    body=miss.length?'<div class="list">'+miss.map(function(p){return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc([whoLine(p),p.pass_code].filter(Boolean).join(', '))+'</small></div></div>'}).join('')+'</div>':(total?'<p class="empty">Everyone is here.</p>':'<p class="empty">Nobody has registered yet.</p>');
   }else{
     var groups=S.teams.map(function(t){return {t:t,miss:teamPeople(t.id).filter(function(p){return !p.checked_in_at})}}).filter(function(g){return g.miss.length});
     body=groups.length?'<div class="list">'+groups.map(function(g){
@@ -472,7 +557,47 @@ function checkinTab(){
   var views='';
   if(!q)views='<div class="row" style="margin:22px 0 10px;justify-content:space-between"><div class="tabs" style="margin:0;border:0;gap:18px"><button data-a="cview" data-v="missing"'+(here?'':' aria-current="page"')+'>Still to arrive ('+(total-inn)+')</button><button data-a="cview" data-v="here"'+(here?' aria-current="page"':'')+'>Checked in ('+inn+')</button></div>'+(here&&inn?'<button class="btn small" data-a="dlhere">Download checked-in sheet</button>':'')+'</div>';
   return '<div class="count"><span class="n">'+inn+'</span><span class="t">of '+total+' checked in.<br>'+(total-inn)+' still to arrive.</span></div>'+
-    '<div class="row" style="margin-bottom:4px"><button class="btn primary" data-a="scan">Scan a pass</button><input class="in search" id="cq" data-i="cq" type="search" placeholder="Or search a name, team or code" aria-label="Search for a participant" value="'+esc(S.cq)+'"></div>'+views+body;
+    '<div class="row" style="margin-bottom:4px"><button class="btn primary" data-a="scan">'+(isWS()?'Scan a ticket':'Scan a pass')+'</button><input class="in search" id="cq" data-i="cq" type="search" placeholder="'+(isWS()?'Or search a name or code':'Or search a name, team or code')+'" aria-label="Search for a participant" value="'+esc(S.cq)+'"></div>'+views+body;
+}
+
+/* ---------- lunch ---------- */
+function whoLine(p){var t=teamOf(p);return isWS()?t.university||'':t.name||''}
+function lunchTab(){
+  if(!HAS_LUNCH)return '<p class="note flag"><b>Lunch needs a one-time database update.</b> Open Supabase, go to <b>SQL Editor</b>, and run the file <code>supabase/migrations/20270102_workshops_and_lunch.sql</code> from the GitHub repository. Then reload this page.</p>';
+  var inn=S.people.filter(function(p){return p.checked_in_at}),ate=inn.filter(function(p){return p.lunch_at});
+  var notIn=S.people.length-inn.length,q=S.lq.trim().toLowerCase(),body='';
+  if(q){
+    var h=S.people.filter(function(p){return ((p.name||'')+' '+p.pass_code+' '+whoLine(p)).toLowerCase().indexOf(q)>-1}).slice(0,8);
+    body=h.length?h.map(function(p){
+      var st=!p.checked_in_at?'not checked in, no lunch':p.lunch_at?'had lunch at '+fmtTime(p.lunch_at):'checked in, no lunch yet';
+      var btn=!p.checked_in_at?'<span class="flagtxt">No lunch</span>':p.lunch_at?'<button class="btn small" data-a="unlunch" data-id="'+p.id+'">Undo</button>':'<button class="btn small primary" data-a="lunch" data-id="'+p.id+'">Give lunch</button>';
+      return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc([whoLine(p),p.pass_code].filter(Boolean).join(', '))+', '+st+'</small></div>'+btn+'</div>';
+    }).join(''):'<p class="empty">No match. Try another spelling.</p>';
+  }else{
+    var done=S.lview==='done';
+    var list=done?ate.slice().sort(function(a,b){return b.lunch_at.localeCompare(a.lunch_at)}):inn.filter(function(p){return !p.lunch_at});
+    body='<div class="row" style="margin:22px 0 10px;justify-content:space-between"><div class="tabs" style="margin:0;border:0;gap:18px"><button data-a="lview" data-v="todo"'+(done?'':' aria-current="page"')+'>Still to eat ('+(inn.length-ate.length)+')</button><button data-a="lview" data-v="done"'+(done?' aria-current="page"':'')+'>Had lunch ('+ate.length+')</button></div></div>'+
+      (list.length?'<div class="list">'+list.map(function(p){return '<div class="hit"><div><b>'+esc(p.name)+'</b><small>'+esc([whoLine(p),p.pass_code].filter(Boolean).join(', '))+'</small></div><span class="sm">'+(p.lunch_at?fmtTime(p.lunch_at):'')+'</span></div>'}).join('')+'</div>':
+        '<p class="empty">'+(done?'Nobody has had lunch yet.':inn.length?'Everyone who checked in has had lunch.':'Nobody has checked in yet. Only people who checked in can get lunch.')+'</p>');
+  }
+  return '<div class="count"><span class="n">'+ate.length+'</span><span class="t">of '+inn.length+' checked-in '+(inn.length===1?'person has':'people have')+' had lunch.<br>'+(notIn?notIn+' did not check in, so they get no lunch.':'Everyone registered has checked in.')+'</span></div>'+
+    '<p class="hint" style="margin:0 0 12px">Scan the same ticket people showed at check-in. Each person gets lunch once, and only if they checked in.</p>'+
+    '<div class="row" style="margin-bottom:4px"><button class="btn primary" data-a="scanlunch">Scan for lunch</button><input class="in search" id="lq" data-i="lq" type="search" placeholder="Or search a name or code" aria-label="Search for a participant" value="'+esc(S.lq)+'"></div>'+body;
+}
+/* Records lunch only if the person is checked in and has not had lunch yet. The conditions are
+   part of the database update itself, so two volunteers scanning the same ticket at the same
+   moment cannot both hand out lunch. */
+async function giveLunch(p){
+  var iso=new Date().toISOString();
+  var r=await sb.from('participants').update({lunch_at:iso}).eq('id',p.id).is('lunch_at',null).not('checked_in_at','is',null).select('id,lunch_at,checked_in_at');
+  if(r.error)return {cls:'err',msg:'Could not record lunch: '+errMsg(r.error)};
+  if(r.data&&r.data.length){p.lunch_at=r.data[0].lunch_at||iso;p.checked_in_at=r.data[0].checked_in_at||p.checked_in_at;return {cls:'ok',msg:p.name+' can have lunch. Enjoy!'}}
+  var f=await sb.from('participants').select('id,lunch_at,checked_in_at').eq('id',p.id).maybeSingle();
+  if(!f.data)return {cls:'err',msg:NOT_SAVED};
+  p.lunch_at=f.data.lunch_at;p.checked_in_at=f.data.checked_in_at;
+  if(!p.checked_in_at)return {cls:'err',msg:p.name+' did not check in, so no lunch.'};
+  if(p.lunch_at)return {cls:'warn',msg:'Lunch already taken. '+p.name+' had lunch at '+fmtTime(p.lunch_at)+'.'};
+  return {cls:'err',msg:NOT_SAVED};
 }
 
 function judgingTab(){
@@ -531,7 +656,7 @@ function reminderHtml(){
   if(e.reminder_sent_at)status='Sent to everyone on '+new Date(e.reminder_sent_at).toLocaleString()+'.';
   else if(r.enabled&&r.send_at)status='Scheduled for '+new Date(r.send_at).toLocaleString()+'. It goes out by itself within about 15 minutes of that time.';
   else status='Not scheduled yet.';
-  return '<h2 class="sec">Reminder email</h2><p class="hint" style="margin:0 0 10px">Send participants the venue and other details with a link to their pass. Schedule it, for example, the evening before the event.</p>'+
+  return '<h2 class="sec">Reminder email</h2><p class="hint" style="margin:0 0 10px">Send participants the venue and other details with a link to their '+(isWS()?'ticket':'pass')+'. Schedule it, for example, the evening before the event.'+(isWS()?' The venue and start time saved here are also added to ticket emails.':'')+'</p>'+
     '<div class="box">'+
     '<div class="fld"><label for="r-venue">Venue</label><input class="in" id="r-venue" data-edit="1" data-i="rem" data-f="venue" value="'+esc(d.venue)+'" placeholder="Building, room and city"></div>'+
     '<div class="fld"><label for="r-time">Start time</label><input class="in" id="r-time" data-edit="1" data-i="rem" data-f="time" value="'+esc(d.time)+'" placeholder="9:00 AM" style="max-width:220px"></div>'+
@@ -581,12 +706,12 @@ function afterHtml(){
   var textFields='';
   if(c.show_text)textFields='<div class="fld"><label for="c-title">Title</label><input class="in" id="c-title" data-edit="1" data-i="cert" data-f="title" value="'+esc(c.title)+'"></div>'+
     '<div class="fld"><label for="c-lead">Line above the name</label><input class="in" id="c-lead" data-edit="1" data-i="cert" data-f="lead" value="'+esc(c.lead)+'"></div>'+
-    '<div class="fld"><label for="c-body">Text below the name</label><textarea class="in" id="c-body" rows="3" data-edit="1" data-i="cert" data-f="body">'+esc(c.body)+'</textarea><div class="hint">You can use {name}, {team} and {event}.</div></div>'+
+    '<div class="fld"><label for="c-body">Text below the name</label><textarea class="in" id="c-body" rows="3" data-edit="1" data-i="cert" data-f="body">'+esc(c.body)+'</textarea><div class="hint">'+(isWS()?'You can use {name} and {event}.':'You can use {name}, {team} and {event}.')+'</div></div>'+
     '<div class="fld"><label>Signatures (optional)</label>'+sign+'</div>'+
     '<div class="fld"><label for="c-col">Text color</label><select class="in" id="c-col" data-edit="1" data-i="cert" data-f="color" style="max-width:200px"><option value="dark"'+(c.color!=='light'?' selected':'')+'>Dark</option><option value="light"'+(c.color==='light'?' selected':'')+'>Light</option></select></div>';
-  return '<h2 class="sec">After the event</h2>'+
-    '<div class="box"><b>Team scores</b><p class="hint">Each team can see only its own scores (averages across judges, no judge names) from a link on its pass.</p><div class="row" style="margin-top:10px"><button class="btn'+(e.scores_visible?'':' primary')+'" data-a="togglescores">'+(e.scores_visible?'Hide scores from teams':'Show scores to teams')+'</button><span class="sm">'+(e.scores_visible?'Teams can see their scores now.':'Scores are hidden from teams.')+'</span></div></div>'+
-    '<div class="box"><b>Certificates</b><p class="hint">Participants download their own certificate from their pass page. Handy when you cannot print one for everyone.</p>'+
+  return '<h2 class="sec">After the event</h2>'+(isWS()?'':
+    '<div class="box"><b>Team scores</b><p class="hint">Each team can see only its own scores (averages across judges, no judge names) from a link on its pass.</p><div class="row" style="margin-top:10px"><button class="btn'+(e.scores_visible?'':' primary')+'" data-a="togglescores">'+(e.scores_visible?'Hide scores from teams':'Show scores to teams')+'</button><span class="sm">'+(e.scores_visible?'Teams can see their scores now.':'Scores are hidden from teams.')+'</span></div></div>')+
+    '<div class="box"><b>Certificates</b><p class="hint">Participants download their own certificate from their '+(isWS()?'ticket':'pass')+' page. Handy when you cannot print one for everyone.</p>'+
     '<label class="row" style="margin:12px 0 6px"><input type="checkbox" style="width:20px;height:20px" data-edit="1" data-i="cert" data-f="enabled"'+(c.enabled?' checked':'')+'> Let participants download certificates <span class="sm">(saves when you tick it)</span></label>'+
     '<label class="row" style="margin:0 0 14px"><input type="checkbox" style="width:20px;height:20px" data-edit="1" data-i="cert" data-f="checked_in_only"'+(c.checked_in_only?' checked':'')+'> Only for people who checked in</label>'+
     '<div class="fld"><label for="c-bg">Your own certificate design (optional)</label><input type="file" id="c-bg" accept="image/png,image/jpeg,image/webp" data-c="certbg"><div class="hint">'+bgNote+' Use a landscape image, about 2000 by 1414 pixels, under 2 MB.</div></div>'+
@@ -602,7 +727,7 @@ function afterHtml(){
     '<div class="row" style="margin-top:14px"><button class="btn primary" data-a="savecert">Save certificate settings</button></div></div>';
 }
 function setupTab(){
-  var e=S.ev, locked=S.scores.length>0;
+  var e=S.ev, locked=S.scores.length>0, ws=isWS();
   var cd=S.critDraft||(S.critDraft=JSON.parse(JSON.stringify(e.criteria)));
   var crits=cd.map(function(c,i){
     return '<div class="crow"><input class="in" data-edit="1" data-i="cl" data-idx="'+i+'" value="'+esc(c.label)+'" aria-label="Criterion name"'+(locked?' disabled':'')+'><input class="in" data-edit="1" data-i="cw" data-idx="'+i+'" type="number" min="1" max="100" value="'+esc(c.weight)+'" aria-label="Weight"'+(locked?' disabled':'')+'><input class="in hintin" data-edit="1" data-i="ch" data-idx="'+i+'" value="'+esc(c.hint||'')+'" placeholder="What judges should look for" aria-label="Description"'+(locked?' disabled':'')+'>'+(locked?'':'<button class="link small" data-a="delcrit" data-v="'+i+'">Remove</button>')+'</div>';
@@ -610,11 +735,11 @@ function setupTab(){
   return '<h2 class="sec" style="margin-top:0">Event details</h2>'+
     '<div class="fld"><label for="s-name">Name</label><input class="in" id="s-name" data-edit="1" data-c="evf" data-f="name" value="'+esc(e.name)+'"></div>'+
     '<div class="fld"><label for="s-date">Date</label><input class="in" id="s-date" data-edit="1" type="date" data-c="evf" data-f="starts_on" value="'+esc(e.starts_on||'')+'" style="max-width:220px"></div>'+
-    '<div class="fld"><label for="s-site">Website address (used in emails)</label><input class="in" id="s-site" data-edit="1" data-c="siteurl" value="'+esc(e.site_url||(/^https?:/.test(location.protocol)?base():''))+'" placeholder="https://your-site.pages.dev/"><div class="hint">Where you host Runsheet. Pass links in emails point here.</div></div>'+
-    '<div class="row"><div class="fld"><label for="s-min">Smallest team</label><input class="in" id="s-min" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="min_team" value="'+e.min_team+'" style="width:110px"></div><div class="fld"><label for="s-max">Largest team</label><input class="in" id="s-max" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="max_team" value="'+e.max_team+'" style="width:110px"></div></div>'+
+    '<div class="fld"><label for="s-site">Website address (used in emails)</label><input class="in" id="s-site" data-edit="1" data-c="siteurl" value="'+esc(e.site_url||(/^https?:/.test(location.protocol)?base():''))+'" placeholder="https://your-site.pages.dev/"><div class="hint">Where you host Runsheet. '+(ws?'Ticket':'Pass')+' links in emails point here.</div></div>'+
+    (ws?'':'<div class="row"><div class="fld"><label for="s-min">Smallest team</label><input class="in" id="s-min" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="min_team" value="'+e.min_team+'" style="width:110px"></div><div class="fld"><label for="s-max">Largest team</label><input class="in" id="s-max" data-edit="1" type="number" min="1" max="10" data-c="evf" data-f="max_team" value="'+e.max_team+'" style="width:110px"></div></div>'+
     '<h2 class="sec">Judging criteria</h2><p class="hint" style="margin:0 0 12px">Each event has its own. Scores run from 1 to 10 and weights are relative, so they do not need to add up to 100.'+(locked?' Criteria are locked because judges have started scoring.':'')+'</p>'+
     crits+(locked?'':'<div class="row" style="margin-top:8px"><button class="btn small" data-a="addcrit"'+(cd.length>=8?' disabled':'')+'>Add a criterion</button><button class="btn primary small" data-a="savecrit">Save criteria</button></div>')+
-    '<h2 class="sec">Teams for each judge</h2><p class="hint" style="margin:0 0 10px">By default every judge scores every team. To split teams between judges, choose them here. This applies to round 1. In the finals every judge scores every finalist.</p>'+assignHtml()+reminderHtml()+afterHtml()+'<h2 class="sec">Invite organizers</h2><p class="hint" style="margin:0 0 8px">Volunteers who help at the gate count as organizers. Share this code. They create an account, choose &ldquo;Join with a code&rdquo;, and enter it.</p>'+
+    '<h2 class="sec">Teams for each judge</h2><p class="hint" style="margin:0 0 10px">By default every judge scores every team. To split teams between judges, choose them here. This applies to round 1. In the finals every judge scores every finalist.</p>'+assignHtml())+reminderHtml()+afterHtml()+'<h2 class="sec">Invite organizers</h2><p class="hint" style="margin:0 0 8px">Volunteers who help at the gate count as organizers. Share this code. They create an account, choose &ldquo;Join with a code&rdquo;, and enter it.</p>'+
     '<div class="linkrow" style="max-width:360px"><input class="in" readonly value="'+esc(e.join_code)+'" aria-label="Join code" style="font-weight:700;letter-spacing:.1em"><button class="btn" data-a="copycode">Copy</button></div>'+
     '<h2 class="sec">Remove this event</h2><p class="hint" style="margin:0 0 10px">Deletes the event with every registration and score. This cannot be undone.</p><button class="btn" data-a="delevent">Delete event</button>';
 }
@@ -622,15 +747,29 @@ function setupTab(){
 /* ---------- public: apply ---------- */
 function newForm(n){var m=[];for(var i=0;i<Math.max(1,n);i++)m.push({name:'',email:'',phone:''});return {team:'',uni:'',members:m}}
 async function bootApply(slug){
-  S.pub=undefined;render();
+  S.pub=undefined;S.pubWS=S.r.name==='register';render();
   var r=await sb.rpc('get_public_event',{p_slug:slug});
   S.pub=r.data||null;
-  if(S.pub)S.form=newForm(S.pub.min_team);
+  if(S.pub&&!S.pubWS)S.pubWS=S.pub.kind==='workshop'||(S.pub.max_team===1&&await kindIsWS('event_kind_for_slug',{p_slug:slug}));
+  if(S.pub)S.form=newForm(S.pubWS?1:S.pub.min_team);
   render();
+}
+function wsApplyView(){
+  var p=S.pub,f=S.form,m=f.members[0];
+  var saved='';try{saved=localStorage.getItem('rs-pass-'+S.r.arg)||''}catch(e){}
+  var head='<p class="muted">'+esc(p.name)+(p.starts_on?', '+fmtDate(p.starts_on):'')+'</p>';
+  if(!p.reg_open)return shell('<main class="narrow">'+head+'<h1>Registration is closed</h1><p class="sub">The organizers are not taking new registrations right now.</p>'+(saved?'<p style="margin-top:18px"><a class="link" href="#/ticket/'+saved+'">View your ticket</a></p>':'')+'</main>',false);
+  function fl(k,label,type){return '<div class="fld"><label for="f-m0-'+k+'">'+label+'</label><input class="in" id="f-m0-'+k+'" data-i="fm" data-idx="0" data-f="'+k+'" type="'+type+'" value="'+esc(m[k])+'" autocomplete="off"><div class="msg" id="e-m0-'+k+'"></div></div>'}
+  return shell('<main class="narrow">'+head+'<h1>Register for the workshop</h1><p class="sub">We will email your ticket with a QR code. Double check your email address.</p>'+
+    (saved?'<p class="note">You already registered from this device. <a class="link" href="#/ticket/'+saved+'">View your ticket</a></p>':'')+
+    '<div style="height:20px"></div>'+fl('name','Full name','text')+fl('email','Email','email')+fl('phone','Mobile number','tel')+
+    '<div class="fld"><label for="f-uni">University or organisation</label><input class="in" id="f-uni" data-i="ft" data-f="uni" value="'+esc(f.uni)+'" autocomplete="off"><div class="msg" id="e-university"></div></div>'+
+    '<div class="row" style="margin-top:12px"><button class="btn primary" data-a="submit" id="subbtn">Register</button></div><p class="msg" id="e-form" style="margin-top:10px"></p></main>',false);
 }
 function applyView(){
   if(S.pub===undefined)return shell(loadingView(),false);
   if(!S.pub)return shell('<main class="narrow"><h1>Link not found</h1><p class="sub">This registration link is not valid. Check with the organizers that you copied it in full.</p></main>',false);
+  if(S.pubWS)return wsApplyView();
   var p=S.pub, f=S.form;
   var saved='';try{saved=localStorage.getItem('rs-pass-'+S.r.arg)||''}catch(e){}
   if(!p.reg_open)return shell('<main class="narrow"><p class="muted">'+esc(p.name)+'</p><h1>Registration is closed</h1><p class="sub">The organizers are not taking new teams right now.</p>'+(saved?'<p style="margin-top:18px"><a class="link" href="#/pass/'+saved+'">View your team\'s pass</a></p>':'')+'</main>',false);
@@ -649,8 +788,16 @@ async function submitForm(){
   document.querySelectorAll('.msg').forEach(function(x){x.textContent=''});
   document.querySelectorAll('.in.bad').forEach(function(x){x.classList.remove('bad')});
   if(btn){btn.disabled=true;btn.textContent='Registering...'}
-  var r=await sb.rpc('register_team',{p_slug:S.r.arg,p_team:f.team,p_university:f.uni,p_members:f.members});
-  if(btn){btn.disabled=false;btn.textContent='Register team'}
+  /* A workshop participant is registered as a one-person team. The team name is internal;
+     if it is taken, try again with a short random ending. */
+  var tn=S.pubWS?String(f.members[0].name||'').trim():f.team;
+  var args=function(){return {p_slug:S.r.arg,p_team:tn,p_university:f.uni,p_members:f.members}};
+  var r=await sb.rpc('register_team',args());
+  if(S.pubWS&&!r.error&&r.data&&!r.data.ok&&(r.data.errors||[]).some(function(x){return x.field==='team'})&&!nameIssue(tn)){
+    tn=tn.slice(0,60)+' '+Math.random().toString(36).slice(2,6).toUpperCase();
+    r=await sb.rpc('register_team',args());
+  }
+  if(btn){btn.disabled=false;btn.textContent=S.pubWS?'Register':'Register team'}
   if(r.error){var ef=$('e-form');if(ef)ef.textContent=errMsg(r.error);return}
   var d=r.data||{};
   if(!d.ok){
@@ -660,26 +807,27 @@ async function submitForm(){
       if(el){el.textContent=er.msg}
       var inp=$(id.replace(/^e-m/,'f-m').replace(/^e-team$/,'f-team').replace(/^e-university$/,'f-uni'));
       if(inp){inp.classList.add('bad');if(!firstEl)firstEl=inp}
-      if(er.field==='form'){var fe=$('e-form');if(fe)fe.textContent=er.msg}
+      if(er.field==='form'||(S.pubWS&&er.field==='team')){var fe=$('e-form');if(fe)fe.textContent=er.msg}
     });
     if(firstEl)firstEl.focus();
     return;
   }
   try{localStorage.setItem('rs-pass-'+S.r.arg,d.token)}catch(e){}
   S.justRegistered=d.token;S.mail='sending';
-  sendPassEmails(d.token);
-  go('#/pass/'+d.token);
+  var ws=S.pubWS;
+  sendPassEmails(d.token,ws);
+  go((ws?'#/ticket/':'#/pass/')+d.token);
 }
-async function sendPassEmails(token){
+async function sendPassEmails(token,ws){
   try{
-    var r=await sb.functions.invoke('send-pass',{body:{token:token}});
+    var r=ws?await sendTickets({token:token}):await sb.functions.invoke('send-pass',{body:{token:token}});
     var d=r.data||{};
     if(r.error)S.mail='failed';
     else if(d.error==='email_not_configured'||d.error==='site_not_set')S.mail='off';
     else if(d.ok&&(d.sent>0||!d.failed))S.mail='sent';
     else S.mail='failed';
   }catch(e){S.mail='failed'}
-  if(S.r.name==='pass')render();
+  if(S.r.name==='pass'||S.r.name==='ticket')render();
 }
 
 /* ---------- public: pass ---------- */
@@ -687,6 +835,8 @@ async function bootPass(token){
   S.passData=undefined;S.passIdx=0;render();
   var r=await sb.rpc('get_pass',{p_token:token});
   S.passData=r.data||null;
+  S.passWS=S.r.name==='ticket'||!!(S.passData&&S.passData.event&&S.passData.event.kind==='workshop');
+  if(S.passData&&!S.passWS&&S.passData.members&&S.passData.members.length===1)S.passWS=await kindIsWS('event_kind_for_token',{p_token:token});
   if(S.passData&&S.r.arg2){var ix=S.passData.members.map(function(m){return m.code}).indexOf(S.r.arg2);if(ix>-1)S.passIdx=ix}
   render();
 }
@@ -702,7 +852,8 @@ function qrSvg(text){
 function passView(){
   var d=S.passData;
   if(d===undefined)return shell(loadingView(),false);
-  if(!d)return shell('<main class="narrow"><h1>Pass not found</h1><p class="sub">This link is not valid. Use the link you were shown right after registering.</p></main>',false);
+  if(!d)return shell('<main class="narrow"><h1>'+(S.r.name==='ticket'?'Ticket':'Pass')+' not found</h1><p class="sub">This link is not valid. Use the link you were shown right after registering, or the one in your email.</p></main>',false);
+  if(S.passWS)return ticketView(d);
   var m=d.members, idx=clamp(S.passIdx,0,m.length-1), p=m[idx], parts=String(p.name).trim().split(/\s+/);
   var tabs=m.length>1?'<div class="ptabs" role="group" aria-label="Choose a teammate">'+m.map(function(x,i){return '<button data-a="pass" data-v="'+i+'" aria-pressed="'+(i===idx)+'">'+esc(first(x.name))+'</button>'}).join('')+'</div>':'';
   var extra='';
@@ -721,6 +872,25 @@ function passView(){
   return shell('<main class="narrow" style="max-width:420px"><h1 style="text-align:center">You are registered</h1><p class="sub" style="text-align:center;margin:8px auto 22px">Show this QR code at the gate. Save this page or take a screenshot.</p>'+mailNote+tabs+
     '<div class="badge"><div class="band">'+esc(d.event.name)+'</div><div class="who">'+esc(parts[0])+'<br>'+esc(parts.slice(1).join(' ')||'\u00a0')+'</div><div class="team">'+esc(d.team.name)+'<br>'+esc(d.team.university)+'</div><div class="qr">'+qrSvg('RS:'+p.code)+'</div><div class="code">'+esc(p.code)+'</div>'+(p.checked_in?'<p class="here">You are checked in</p>':'')+'</div>'+extra+
     '<p class="hint" style="text-align:center;margin-top:18px">Anyone with this link can see your team\'s passes, so share it only with your teammates.</p></main>',false);
+}
+
+function ticketView(d){
+  var m=d.members, idx=clamp(S.passIdx,0,m.length-1), p=m[idx], parts=String(p.name).trim().split(/\s+/);
+  var tabs=m.length>1?'<div class="ptabs" role="group" aria-label="Choose a person">'+m.map(function(x,i){return '<button data-a="pass" data-v="'+i+'" aria-pressed="'+(i===idx)+'">'+esc(first(x.name))+'</button>'}).join('')+'</div>':'';
+  var extra='',c=d.certificate;
+  if(c){
+    if(!c.checked_in_only||p.checked_in)extra+='<p class="passact" style="text-align:center;margin-top:12px"><button class="btn primary" data-a="certdl">Download your certificate</button></p>';
+    else extra+='<p class="hint" style="text-align:center;margin-top:12px">Certificates are for people who checked in at the workshop.</p>';
+  }
+  var mailNote='';
+  if(S.justRegistered&&S.justRegistered===S.r.arg){
+    if(S.mail==='sending')mailNote='<p class="note">Sending your ticket by email...</p>';
+    else if(S.mail==='sent')mailNote='<p class="note">We emailed your ticket. If you do not see it, check your spam folder.</p>';
+    else if(S.mail==='failed')mailNote='<p class="note flag">We could not send the email. Save this page\'s link instead, it works any time.</p>';
+  }
+  return shell('<main class="narrow" style="max-width:420px"><h1 style="text-align:center">Your ticket</h1><p class="sub" style="text-align:center;margin:8px auto 22px">Hi '+esc(first(p.name))+', welcome to '+esc(d.event.name)+(d.event.starts_on?' on '+esc(fmtDate(d.event.starts_on)):'')+'. Show this QR code at check-in. Save this page or take a screenshot.</p>'+mailNote+tabs+
+    '<div class="badge"><div class="band">'+esc(d.event.name)+'</div><div class="who">'+esc(parts[0])+'<br>'+esc(parts.slice(1).join(' ')||'\u00a0')+'</div><div class="team">'+esc(d.team.university||'')+'</div><div class="qr">'+qrSvg('RS:'+p.code)+'</div><div class="code">'+esc(p.code)+'</div>'+(p.checked_in?'<p class="here">You are checked in</p>':'')+'</div>'+extra+
+    '<p class="hint" style="text-align:center;margin-top:18px">This ticket is for you only. Do not share this link.</p></main>',false);
 }
 
 /* ---------- public: judge ---------- */
@@ -842,7 +1012,7 @@ async function downloadCert(){
   var d=S.passData,p=d.members[clamp(S.passIdx,0,d.members.length-1)];
   toast('Preparing your certificate...');
   var cv=document.createElement('canvas');
-  await drawCert(cv,d.certificate,{name:p.name,team:d.team.name,event:d.event.name,date:d.event.starts_on?fmtDate(d.event.starts_on):''});
+  await drawCert(cv,d.certificate,{name:p.name,team:S.passWS?(d.team.university||''):d.team.name,event:d.event.name,date:d.event.starts_on?fmtDate(d.event.starts_on):''});
   try{
     cv.toBlob(function(b){
       if(!b){toast('Could not create the certificate. Please try again.');return}
@@ -857,9 +1027,17 @@ async function downloadCert(){
 function modal(){
   var m=S.modal,b='';if(!m)return '';
   if(m.type==='score')b=scoreSheet(m);
-  else if(m.type==='newevent')b='<h2>New event</h2><div class="fld"><label for="ne-name">Event name</label><input class="in" id="ne-name" data-enter="mkevent" placeholder="Autumn Hackathon 2026"></div><div class="fld"><label for="ne-date">Date (optional)</label><input class="in" id="ne-date" type="date" style="max-width:220px"></div><p class="msg" id="ne-msg"></p><div class="srow"><button class="btn primary" data-a="mkevent">Create event</button><button class="btn" data-a="close">Cancel</button></div>';
+  else if(m.type==='newevent')b='<h2>New event</h2><div class="fld"><label for="ne-name">Event name</label><input class="in" id="ne-name" data-enter="mkevent" placeholder="Autumn Hackathon 2026"></div>'+
+    '<div role="radiogroup" aria-label="Type of event" style="margin:0 0 14px"><p style="font-weight:600;font-size:14.5px;margin:0 0 6px">Type of event</p>'+
+    '<label class="row" style="margin:0 0 8px;align-items:flex-start;gap:10px;flex-wrap:nowrap"><input type="radio" name="ne-kind" value="hackathon" checked style="width:20px;height:20px;margin-top:2px"><span><b>Hackathon</b><br><span class="sm">Teams, judging, finals and winners</span></span></label>'+
+    '<label class="row" style="margin:0;align-items:flex-start;gap:10px;flex-wrap:nowrap"><input type="radio" name="ne-kind" value="workshop" style="width:20px;height:20px;margin-top:2px"><span><b>Workshop</b><br><span class="sm">One ticket per person, emailed with a QR code. Check-in and lunch.</span></span></label></div>'+
+    '<div class="fld"><label for="ne-date">Date (optional)</label><input class="in" id="ne-date" type="date" style="max-width:220px"></div><p class="msg" id="ne-msg"></p><div class="srow"><button class="btn primary" data-a="mkevent">Create event</button><button class="btn" data-a="close">Cancel</button></div>';
   else if(m.type==='joinevent')b='<h2>Join with a code</h2><p class="hint" style="margin:0 0 10px">Ask the organizer for the event\'s join code.</p><div class="fld"><input class="in" id="je-code" data-enter="dojoin" aria-label="Join code" placeholder="Code" style="text-transform:uppercase;letter-spacing:.1em"></div><p class="msg" id="je-msg"></p><div class="srow"><button class="btn primary" data-a="dojoin">Join</button><button class="btn" data-a="close">Cancel</button></div>';
-  else if(m.type==='import')b='<h2>Import from a sheet</h2><p class="hint" style="margin:0 0 10px">Copy all rows from your Google Forms responses sheet, header included, or upload a CSV. We look for team, name, email, phone and university columns.</p><textarea id="imp" aria-label="Paste rows here" placeholder="Team name,Full name,Email,Phone,University"></textarea><div class="srow"><input type="file" id="impfile" accept=".csv,.tsv,.txt" data-c="impfile" aria-label="Upload a CSV file"></div><div class="srow"><button class="btn primary" data-a="doimport" id="impbtn">Import</button><button class="btn" data-a="close">Cancel</button></div>';
+  else if(m.type==='import')b='<h2>Import from a sheet</h2><p class="hint" style="margin:0 0 10px">'+(isWS()?'Copy all rows from your sheet, header included, or upload a CSV. Each row becomes one participant with their own ticket. We look for name, email, phone and organisation columns. Only the name column is required.':'Copy all rows from your Google Forms responses sheet, header included, or upload a CSV. We look for team, name, email, phone and university columns.')+'</p><textarea id="imp" aria-label="Paste rows here" placeholder="'+(isWS()?'Full name,Email,Phone,Organisation':'Team name,Full name,Email,Phone,University')+'"></textarea><div class="srow"><input type="file" id="impfile" accept=".csv,.tsv,.txt" data-c="impfile" aria-label="Upload a CSV file"></div><div class="srow"><button class="btn primary" data-a="doimport" id="impbtn">Import</button><button class="btn" data-a="close">Cancel</button></div>';
+  else if(m.type==='addws'){
+    var awf=function(k,label,type){return '<div class="fld"><label for="aw-'+k+'">'+label+'</label><input class="in" id="aw-'+k+'" type="'+type+'" autocomplete="off"'+(k==='org'?' data-enter="doaddws"':'')+'></div>'};
+    b='<h2>Add a participant</h2>'+awf('name','Full name','text')+awf('email','Email','email')+awf('phone','Mobile number (optional)','tel')+awf('org','University or organisation (optional)','text')+'<p class="msg" id="aw-msg"></p><div class="srow"><button class="btn primary" data-a="doaddws" id="awbtn">Add participant</button><button class="btn" data-a="close">Cancel</button></div>';
+  }
   else if(m.type==='text')b='<h2>'+esc(m.title)+'</h2><textarea id="txt" readonly aria-label="'+esc(m.title)+'">'+esc(m.text)+'</textarea><div class="srow"><button class="btn primary" data-a="copytxt">Copy</button><button class="btn" data-a="close">Close</button></div>';
   else if(m.type==='assign'){
     var aj=S.judges.filter(function(x){return x.id===m.jid})[0]||{name:''};
@@ -877,8 +1055,8 @@ function render(){
   try{ss=a.selectionStart;se=a.selectionEnd}catch(e){}
   var n=S.r.name,h;
   if(!S.ready)h=loadingView();
-  else if(n==='apply')h=applyView();
-  else if(n==='pass')h=passView();
+  else if(n==='apply'||n==='register')h=applyView();
+  else if(n==='pass'||n==='ticket')h=passView();
   else if(n==='judge')h=judgeView();
   else if(n==='results')h=resultsView();
   else if(!S.user)h=authView();
@@ -911,12 +1089,13 @@ function parseCSV(text,d){
   if(f!==''||row.length){row.push(f);rows.push(row)}
   return rows.filter(function(r){return r.some(function(x){return x.trim()})});
 }
-async function importCSV(text){
+async function importCSV(text,progress){
   text=String(text||'').trim();
   if(!text)return {err:'Paste some rows or choose a file first.'};
   var line=text.split('\n')[0], d=(line.indexOf('\t')>-1&&line.indexOf(',')<0)?'\t':',';
   var rows=parseCSV(text,d);
   if(rows.length<2)return {err:'Include the header row and at least one person.'};
+  if(isWS())return importWS(rows,progress);
   var col={};
   rows[0].map(function(x){return x.toLowerCase()}).forEach(function(x,i){
     var k=/team/.test(x)?'team':/mail/.test(x)?'email':/phone|mobile|whatsapp|contact/.test(x)?'phone':/univers|institut|college|organi/.test(x)?'uni':/name/.test(x)?'name':null;
@@ -946,11 +1125,39 @@ async function importCSV(text){
   }
   return {t:newT,p:added,s:skipped};
 }
+/* Workshop sheets: one row per participant, each gets their own one-person team and ticket. */
+async function importWS(rows,progress){
+  var col={};
+  rows[0].map(function(x){return x.toLowerCase()}).forEach(function(x,i){
+    var k=/mail/.test(x)?'email':/phone|mobile|whatsapp|contact|cell/.test(x)?'phone':/univers|institut|college|organi|company|school|employer|affiliation/.test(x)?'org':/first/.test(x)?'first':/last|surname/.test(x)?'last':/team/.test(x)?null:/name/.test(x)?'name':null;
+    if(k&&col[k]==null)col[k]=i;
+  });
+  if(col.name==null&&col.first==null)return {err:'We need a name column in the header row.'};
+  var cell=function(r,k){return col[k]!=null?String(r[col[k]]||'').trim():''};
+  var seen={},added=0,skipped=0,body=rows.slice(1);
+  S.people.forEach(function(p){if(p.email)seen[p.email.toLowerCase()]=1});
+  for(var i=0;i<body.length;i++){
+    if(progress)progress(i+1,body.length);
+    var r=body[i],nm=col.name!=null?cell(r,'name'):[cell(r,'first'),cell(r,'last')].filter(Boolean).join(' ');
+    var em=cell(r,'email').toLowerCase();
+    if(!nm&&!em){skipped++;continue}
+    if(em&&seen[em]){skipped++;continue}
+    var res=await addWsPerson({name:nm,email:em,phone:cell(r,'phone'),org:cell(r,'org')});
+    if(res.error){skipped++;continue}
+    if(em)seen[em]=1;added++;
+  }
+  return {t:0,p:added,s:skipped,ws:true};
+}
 function exportCSV(){
+  if(isWS()){
+    var out0=['Name,Organisation,Email,Phone,Ticket code,Ticket link,Checked in'+(HAS_LUNCH?',Lunch':'')];
+    S.people.forEach(function(p){out0.push([p.name,orgOf(p),p.email,p.phone,p.pass_code,ticketLink(p),p.checked_in_at?fmtTime(p.checked_in_at):''].concat(HAS_LUNCH?[p.lunch_at?fmtTime(p.lunch_at):'']:[]).map(csvCell).join(','))});
+    return out0.join('\n');
+  }
   var q=csvCell;
   var tmap={};S.teams.forEach(function(t){tmap[t.id]=t});
-  var out=['Team,University,Name,Email,Phone,Pass code,Checked in'];
-  S.people.forEach(function(p){var t=tmap[p.team_id]||{};out.push([t.name,t.university,p.name,p.email,p.phone,p.pass_code,p.checked_in_at?fmtTime(p.checked_in_at):''].map(q).join(','))});
+  var out=['Team,University,Name,Email,Phone,Pass code,Checked in'+(HAS_LUNCH?',Lunch':'')];
+  S.people.forEach(function(p){var t=tmap[p.team_id]||{};out.push([t.name,t.university,p.name,p.email,p.phone,p.pass_code,p.checked_in_at?fmtTime(p.checked_in_at):''].concat(HAS_LUNCH?[p.lunch_at?fmtTime(p.lunch_at):'']:[]).map(q).join(','))});
   return out.join('\n');
 }
 function download(name,text){
@@ -963,9 +1170,11 @@ function download(name,text){
 
 /* ---------- scanner ---------- */
 var scanStream=null,scanRaf=0,scanLast={code:'',t:0},detector=null;
-async function startScan(){
-  var box=$('scan');
-  box.innerHTML='<video id="vid" playsinline muted></video><div class="ov"><div class="res" id="scanres" aria-live="polite">Point the camera at a pass.</div><button class="btn" data-a="stopscan">Done</button></div>';
+async function startScan(mode){
+  S.scanMode=mode==='lunch'?'lunch':'checkin';scanLast={code:'',t:0};
+  var box=$('scan'),what=isWS()?'ticket':'pass';
+  box.setAttribute('aria-label',S.scanMode==='lunch'?'Scan for lunch':'Scan a '+what);
+  box.innerHTML='<video id="vid" playsinline muted></video><div class="ov"><div class="res" id="scanres" aria-live="polite">'+(S.scanMode==='lunch'?'Lunch: point the camera at a '+what+'.':'Check-in: point the camera at a '+what+'.')+'</div><button class="btn" data-a="stopscan">Done</button></div>';
   box.classList.add('on');
   try{
     scanStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
@@ -977,7 +1186,7 @@ async function startScan(){
   }
 }
 function stopScan(){
-  cancelAnimationFrame(scanRaf);
+  cancelAnimationFrame(scanRaf);S.scanMode='checkin';
   if(scanStream){scanStream.getTracks().forEach(function(t){t.stop()});scanStream=null}
   var box=$('scan');if(box){box.classList.remove('on');box.innerHTML=''}
 }
@@ -1004,7 +1213,14 @@ async function onCode(raw){
   scanLast={code:code,t:now};
   var res=$('scanres');if(!res)return;
   var p=S.people.filter(function(x){return x.pass_code===code})[0];
-  if(!p){res.className='res err';res.textContent='Pass not found for this event.';return}
+  if(!p){res.className='res err';res.textContent=(isWS()?'Ticket':'Pass')+' not found for this event.';return}
+  if(S.scanMode==='lunch'){
+    res.className='res';res.textContent='Checking '+p.name+'...';
+    var g=await giveLunch(p);
+    res.className='res '+g.cls;res.textContent=g.msg;
+    if(g.cls==='ok'&&navigator.vibrate)try{navigator.vibrate(60)}catch(e){}
+    render();return;
+  }
   var t=S.teams.filter(function(x){return x.id===p.team_id})[0]||{name:''};
   if(p.checked_in_at){res.className='res warn';res.textContent=p.name+' was already checked in at '+fmtTime(p.checked_in_at)+'.';return}
   var iso=new Date().toISOString();
@@ -1012,7 +1228,7 @@ async function onCode(raw){
   if(r.error||noRows(r)){res.className='res err';res.textContent='Could not check in: '+(r.error?errMsg(r.error):NOT_SAVED);return}
   p.checked_in_at=iso;
   var k=teamPeople(p.team_id).filter(function(x){return x.checked_in_at}).length;
-  res.className='res ok';res.textContent=p.name+' is in. '+k+' of '+teamPeople(p.team_id).length+' from '+t.name+' are here.';
+  res.className='res ok';res.textContent=isWS()?p.name+' is checked in.'+(t.university?' '+t.university+'.':''):p.name+' is in. '+k+' of '+teamPeople(p.team_id).length+' from '+t.name+' are here.';
   if(navigator.vibrate)try{navigator.vibrate(60)}catch(e){}
   render();
 }
@@ -1020,12 +1236,13 @@ async function onCode(raw){
 /* ---------- actions ---------- */
 async function setIn(pid,on){
   var p=S.people.filter(function(x){return x.id===pid})[0];if(!p)return;
+  if(!on&&p.lunch_at){toast(p.name+' already had lunch at '+fmtTime(p.lunch_at)+'. Undo the lunch in the Lunch tab first.');return}
   var iso=on?new Date().toISOString():null;
   var r=await sb.from('participants').update({checked_in_at:iso}).eq('id',pid).select('id');
   if(r.error){toast(errMsg(r.error));return}
   if(noRows(r)){toast(NOT_SAVED);return}
   p.checked_in_at=iso;
-  if(on){var t=S.teams.filter(function(x){return x.id===p.team_id})[0]||{name:''};toast(p.name+' from '+t.name+' is in.')}
+  if(on){var t=S.teams.filter(function(x){return x.id===p.team_id})[0]||{name:''};toast(isWS()?p.name+' is checked in.':p.name+' from '+t.name+' is in.')}
   render();
 }
 async function patchEvent(fields,okMsg){
@@ -1051,9 +1268,18 @@ async function act(a,el,ev){
     case 'newevent':S.modal={type:'newevent',fresh:true};break;
     case 'joinevent':S.modal={type:'joinevent',fresh:true};break;
     case 'mkevent':{
-      var nm=($('ne-name')||{}).value||'',dt=($('ne-date')||{}).value||null;
+      var nm=($('ne-name')||{}).value||'',dt=($('ne-date')||{}).value||null,m=$('ne-msg');
+      var kd=(document.querySelector('input[name="ne-kind"]:checked')||{}).value||'hackathon';
+      if(kd==='workshop'&&!S.hasKind){if(m)m.textContent='Workshops need a one-time database update first. In Supabase, open SQL Editor and run supabase/migrations/20270102_workshops_and_lunch.sql from the GitHub repository, then reload this page.';return}
       var r=await sb.rpc('create_event',{p_name:nm,p_date:dt||null});
-      if(r.error){var m=$('ne-msg');if(m)m.textContent=errMsg(r.error);return}
+      if(r.error){if(m)m.textContent=errMsg(r.error);return}
+      if(kd==='workshop'){
+        var wf={kind:'workshop',min_team:1,max_team:1};
+        var cb=r.data&&r.data.certificate;
+        if(cb&&/\{team\}/.test(cb.body||''))wf.certificate=Object.assign({},cb,{body:'took part in {event}.'});
+        var wr=await sb.from('events').update(wf).eq('id',r.data.id).select('id');
+        if(wr.error||noRows(wr))toast('The event was created, but as a hackathon: '+(wr.error?errMsg(wr.error):NOT_SAVED));
+      }
       S.modal=null;go('#/event/'+r.data.id);return;
     }
     case 'dojoin':{
@@ -1062,17 +1288,18 @@ async function act(a,el,ev){
       if(jr.error){var jm=$('je-msg');if(jm)jm.textContent=errMsg(jr.error);return}
       S.modal=null;go('#/event/'+jr.data);return;
     }
-    case 'tab':S.tab=v;S.cq='';break;
+    case 'tab':S.tab=v;S.cq='';S.lq='';break;
     case 'toggle':S.open[id]=!S.open[id];break;
     case 'copyapply':copy(applyLink(),'Registration link copied');return;
     case 'toggleReg':await patchEvent({reg_open:!S.ev.reg_open},S.ev.reg_open?'Registration closed':'Registration open');return;
     case 'import':S.modal={type:'import',fresh:true};break;
     case 'doimport':{
       var btn=$('impbtn');if(btn){btn.disabled=true;btn.textContent='Importing...'}
-      var res=await importCSV(($('imp')||{}).value);
+      var res=await importCSV(($('imp')||{}).value,function(i,n){var b=$('impbtn');if(b)b.textContent='Importing '+i+' of '+n+'...'});
       if(res.err){if(btn){btn.disabled=false;btn.textContent='Import'}toast(res.err);return}
       S.modal=null;await reloadTeamsAndEvent();
-      toast('Added '+plural(res.t,'team')+' and '+plural(res.p,'person','people')+(res.s?'. Skipped '+res.s+' (duplicate emails or bad rows).':'. Check any rows marked to fix.'));break;
+      if(res.ws)toast('Added '+plural(res.p,'participant')+(res.s?'. Skipped '+res.s+' (already registered, or no name and email).':'.')+(res.p?' Now click "Email tickets now" to send their tickets.':''));
+      else toast('Added '+plural(res.t,'team')+' and '+plural(res.p,'person','people')+(res.s?'. Skipped '+res.s+' (duplicate emails or bad rows).':'. Check any rows marked to fix.'));break;
     }
     case 'export':{
       var csv=exportCSV();
@@ -1080,7 +1307,7 @@ async function act(a,el,ev){
       break;
     }
     case 'addperson':{
-      var ar=await sb.from('participants').insert({event_id:S.ev.id,team_id:id,name:'',email:'',phone:''}).select('id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at').single();
+      var ar=await sb.from('participants').insert({event_id:S.ev.id,team_id:id,name:'',email:'',phone:''}).select(pcols()).single();
       if(ar.error){toast(errMsg(ar.error));return}
       S.people.push(ar.data);break;
     }
@@ -1094,13 +1321,40 @@ async function act(a,el,ev){
     }
     case 'delteam':{
       var tt=S.teams.filter(function(x){return x.id===id})[0];if(!tt)return;
-      if(!window.confirm('Remove team "'+tt.name+'" and everyone in it?'))return;
+      var wp=isWS()?teamPeople(id)[0]:null;
+      if(!window.confirm(isWS()?'Remove '+((wp&&wp.name)||'this participant')+'? Their ticket will stop working.':'Remove team "'+tt.name+'" and everyone in it?'))return;
       var tr=await sb.from('teams').delete().eq('id',id).select('id');
       if(tr.error){toast(errMsg(tr.error));return}
       if(noRows(tr)){toast(NOT_SAVED);return}
       S.teams=S.teams.filter(function(x){return x.id!==id});S.people=S.people.filter(function(x){return x.team_id!==id});break;
     }
-    case 'scan':startScan();return;
+    case 'scan':startScan('checkin');return;
+    case 'scanlunch':startScan('lunch');return;
+    case 'lview':S.lview=v;break;
+    case 'lunch':{
+      var lp=findPerson(id);if(!lp)return;
+      var lg=await giveLunch(lp);toast(lg.msg);break;
+    }
+    case 'unlunch':{
+      var up=findPerson(id);if(!up)return;
+      var ur=await sb.from('participants').update({lunch_at:null}).eq('id',id).select('id');
+      if(ur.error){toast(errMsg(ur.error));return}
+      if(noRows(ur)){toast(NOT_SAVED);return}
+      up.lunch_at=null;toast('Lunch undone for '+up.name);break;
+    }
+    case 'copyticket':{var cp=findPerson(id),cl=cp&&ticketLink(cp);if(cl)copy(cl,'Ticket link copied for '+cp.name);else toast('No ticket link yet. Refresh the page and try again.');return}
+    case 'addws':S.modal={type:'addws',fresh:true};break;
+    case 'doaddws':{
+      var awv=function(k){return (($('aw-'+k)||{}).value||'').trim()};
+      var row={name:awv('name'),email:awv('email').toLowerCase(),phone:awv('phone'),org:awv('org')},awm=$('aw-msg');
+      var awi=nameIssue(row.name)||emailIssue(row.email);
+      if(!awi&&S.people.some(function(x){return (x.email||'').toLowerCase()===row.email}))awi='Someone with this email is already registered.';
+      if(awi){if(awm)awm.textContent=awi;return}
+      var awb=$('awbtn');if(awb){awb.disabled=true;awb.textContent='Adding...'}
+      var ad=await addWsPerson(row);
+      if(ad.error){if(awb){awb.disabled=false;awb.textContent='Add participant'}if(awm)awm.textContent=ad.error;return}
+      S.modal=null;S.q='';S.open[ad.p.id]=true;toast(row.name+' added. Email their ticket when you are ready.');break;
+    }
     case 'stopscan':stopScan();break;
     case 'tgl':{var px=findPerson(id);if(px)await setIn(id,!px.checked_in_at);return}
     case 'addjudge':{
@@ -1177,19 +1431,23 @@ async function act(a,el,ev){
       if(sr.error||!(sr.data&&sr.data.ok)){toast((sr.data&&sr.data.error)||errMsg(sr.error));return}
       S.modal=null;S.sheet=null;await loadJudge(S.r.arg);toast('Score saved for '+sm.name);return;
     }
-    case 'emailall':case 'emailone':{
+    case 'emailall':case 'emailone':case 'emailtickets':{
       var eb={event_id:S.ev.id};if(a==='emailone')eb.participant_id=id;
       if(!(await ensureSiteUrl()))return;
-      toast('Sending emails...');
-      var er=await sb.functions.invoke('send-pass',{body:eb});
+      var wsm=isWS();
+      toast(wsm?'Sending tickets...':'Sending emails...');
+      var er=wsm?await sendTickets(eb):await sb.functions.invoke('send-pass',{body:eb});
       var ed=er.data||{};
       if(er.error){toast('Could not reach the email service. Please try again.');return}
       if(ed.error==='email_not_configured'){toast('Email is not set up yet. Add your email key in Supabase first.');return}
       if(ed.error==='site_not_set'){toast('Set your website address in Setup first, then try again.');return}
       if(ed.error==='not_allowed'){toast('You are not allowed to send emails for this event.');return}
-      var pr=await sb.from('participants').select('id,team_id,name,email,phone,pass_code,checked_in_at,created_at,pass_email_sent_at').eq('event_id',S.ev.id).order('created_at');
+      if(wsm&&ed.ok===false&&!ed.sent&&!ed.failed&&ed.error){toast(ed.error==='sender_missing'?'Add and verify a sender email address in Brevo first, then try again.':ed.error==='brevo_key_rejected'?'Brevo did not accept the email key. Check BREVO_API_KEY in Supabase, Edge Functions, Secrets.':'Could not send the tickets ('+ed.error+'). Check the send-ticket logs in Supabase.');return}
+      var pr=await loadPeople(S.ev.id);
       if(pr.data)S.people=pr.data;
-      toast(ed.sent?'Sent '+plural(ed.sent,'email')+(ed.failed?'. '+ed.failed+' failed.':'.'):(ed.failed?'Could not send: '+(ed.error||'unknown error'):'Nothing to send.'));
+      toast((ed.sent?'Sent '+plural(ed.sent,wsm?'ticket':'email')+(ed.failed?'. '+ed.failed+' failed: '+(ed.error||'unknown error')+'.':'.'):(ed.failed?'Could not send: '+(ed.error||'unknown error'):'Nothing to send.'))+
+        (ed.remaining?' '+ed.remaining+' still to send. Press the button again.':'')+
+        (er.fallback&&ed.sent?' These emails have a link to the ticket but no QR code. Set up send-ticket (see the README) to include it.':''));
       break;
     }
     case 'savereminder':await remSave(false);return;
@@ -1310,6 +1568,7 @@ document.addEventListener('input',function(e){
   var t=e.target,i=t.dataset&&t.dataset.i;if(!i)return;
   if(i==='q'){S.q=t.value;render()}
   else if(i==='cq'){S.cq=t.value;render()}
+  else if(i==='lq'){S.lq=t.value;render()}
   else if(i==='sl'&&S.modal){
     var crit=S.jd.event.criteria,k=+t.dataset.idx;
     S.modal.marks[crit[k].key]=+t.value;
